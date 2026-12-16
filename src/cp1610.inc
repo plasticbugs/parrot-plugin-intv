@@ -26,7 +26,16 @@
 #else
 #define CP1610_HOT
 #endif
-#define CP1610_INLINE inline __attribute__((always_inline))
+// Each instruction's function once, called from the opcode switch with its
+// registers: inlined, the 1,024 cases come to 139 KB of code, which the
+// cart's RAM can't spare (the CPU is a small part of a frame's time).
+#ifndef CP1610_INLINE
+#ifdef __clang__
+#define CP1610_INLINE __attribute__((noinline))
+#else
+#define CP1610_INLINE __attribute__((noinline, noclone))
+#endif
+#endif
 
 cp1610_t cp1610;
 
@@ -709,6 +718,7 @@ static CP1610_INLINE void cp1610_b(int dir)
  ***************************************************/
 static CP1610_INLINE void cp1610_nopp(int dir)
 {
+	(void)dir;
 	cp1610_readop(m_r[7]);
 	m_r[7]++;
 	m_icount -= 7;
@@ -1010,6 +1020,7 @@ static CP1610_INLINE void cp1610_besc(int dir)
  ***************************************************/
 static CP1610_INLINE void cp1610_bext(int ext, int dir)
 {
+	(void)ext;
 	uint16_t offset = cp1610_readop(m_r[7]);
 	m_r[7]++;
 

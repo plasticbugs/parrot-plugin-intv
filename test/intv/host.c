@@ -123,7 +123,7 @@ int main(int argc, char **argv) {
         if (!best.data || best.usize > room * 2 || !swzip_read(&best, (uint8_t *)buf)) { fprintf(stderr, "%s: no game in it\n", game); return 1; }
         gn = best.usize;
         const uint8_t *b = (const uint8_t *)buf;
-        rom = gn > 3 && b[0] == 0xa8 && b[2] == (b[1] ^ 0xff);
+        rom = gn > 3 && b[0] == 0xa8 && (b[1] ^ b[2]) == 0xff;
     } else {
         if (gn > room * 2) { fprintf(stderr, "too big\n"); return 1; }
         memcpy(buf, g, gn);

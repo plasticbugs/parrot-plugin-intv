@@ -130,7 +130,7 @@ int cart_load(intv_cart_t *c, uint16_t *buf, size_t bytes, size_t room, bool rom
         // each segment's first and last page, its words (high byte first)
         // and a CRC-16; then the access tables (MAME leaves them out)
         uint8_t *b = (uint8_t *)buf;
-        if (bytes < 3 || b[0] != 0xa8 || b[2] != (b[1] ^ 0xff)) return CART_BAD;
+        if (bytes < 3 || b[0] != 0xa8 || (b[1] ^ b[2]) != 0xff) return CART_BAD;
         const int nseg = b[1];
         size_t at = 3, out = 0;     // out: words so far, packed at buf's start
         // first where each segment's words go, then the moves (out <= at always)

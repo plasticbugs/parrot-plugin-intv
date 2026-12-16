@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Parrot Cart
+//
+// test/bench.c -- the plugin's work for each list, for tools/armcount: the
+// Intellivision runs a frame, its picture goes into the encoder when it
+// wants one, and the list is made, as src/main.c's loop does. The BIOS, a
+// game and a played game's inputs come from files (none of them in the
+// repository):
+//
+//   tools/armcount/build.sh /tmp/intv-bench.elf test/bench.c src/cart.c
+//       lib/ay2sn/ay2sn.c sdk/firmware/revc/sdk/swzip.c
+//       --hot src/intv.c src/intvcv.c lib/nescv/nescv.c -- -Isrc -DNESCV_FAST_KEYS
+//   ~/armcount-venv/bin/python3 tools/armcount/armcount.py /tmp/intv-bench.elf
+//       --load bench_exec=exec.bin --load bench_grom=grom.bin
+//       --load bench_data=GAME.zip --load bench_script=script.txt --lists 3600 --from 2
+//
+// (each one command). The script is test/intv's (mkcart.py's MAME lines:
+// "FRAME lkey|ldisc|rkey|rdisc HEX"), so a bench plays what a compare
+// played. test/intv/bench.sh runs it.
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "benchclock.h"
+#include "cart.h"
+#include "intv.h"
+#include "intvcv.h"
+#include "swzip.h"
+
+uint8_t bench_exec[0x2000], bench_grom[0x800];
+uint8_t bench_data[0x10000];            // the game: a zip, or the .int itself
+char bench_script[65536];
+
+static uint16_t pool[0x8000];
+static intv_cart_t cart;
+static nescv_t enc;
+static uint8_t list[NESCV_LIST_MAX];
+uint32_t pictures, list_bytes;          // (--print pictures)
+static uint16_t keypad[2], disc[2];
+
+static const char *ev = bench_script;
+static void inputs_to(unsigned frame) {
+    while (*ev) {
+        char *e;
+        const unsigned f = (unsigned)strtoul(ev, &e, 10);
+        if (e == ev || f > frame) break;
+        while (*e == ' ') e++;
+        const char side = e[0], what = e[1];
+        while (*e && *e != ' ') e++;
+        const uint16_t v = (uint16_t)strtoul(e, &e, 16);
+        const int c = side == 'l' ? 1 : 0;      // intv.ctrl[1] is the left controller
+        if (what == 'k') keypad[c] = v;
+        else disc[c] = v;
+        ev = strchr(e, '\n') ? strchr(e, '\n') + 1 : e + strlen(e);
+    }
+    for (int c = 0; c < 2; c++) intv.ctrl[c] = intv_ctrl_code(keypad[c], disc[c]);
+}
+
+static void bench_start(void) {
+    size_t n = sizeof bench_data;
+    uint8_t *bytes = (uint8_t *)pool;
+    if (bench_data[0] == 'P' && bench_data[1] == 'K') {
+        swzip_entry_t e, best = {0};
+        for (int i = 0; swzip_entry(bench_data, sizeof bench_data, i, &e); i++)
+            if (e.usize > best.usize) best = e;
+        swzip_read(&best, bytes);
+        n = best.usize;
+    } else {
+        while (n > 2 && bench_data[n - 1] == 0 && bench_data[n - 2] == 0) n -= 2;
+        memcpy(bytes, bench_data, n);
+    }
+    cart_info_t info;
+    cart_load(&cart, pool, n, sizeof pool / 2, false, &info);
+    intv_power(bench_exec, bench_grom, &cart);
+    nescv_init(&enc);
+    intvcv_init();
+}
+
+static void bench_list(void) {
+    inputs_to(intv.frames);             // frame n's events, read in frame n + 1
+    intv_frame();
+    if (nescv_wants_picture(&enc)) intvcv_picture(&enc, ++pictures);
+    uint8_t psg[AY2SN_OUT_MAX];
+    const int npsg = intvcv_sound(psg);
+    list_bytes += (uint32_t)nescv_tv_frame(&enc, psg, npsg, list);
+}
+
+#ifdef BENCH_HOST
+#include <stdio.h>
+void bench_mark(void) {
+    static uint32_t lists, limit, t0;
+    if (!limit) {
+        const char *n = getenv("BENCH_LISTS");
+        limit = n && atoi(n) > 0 ? (uint32_t)atoi(n) : 600;
+        t0 = bench_us();
+    }
+    if (++lists >= limit) {
+        printf("%u lists in %u ms on this computer, %u pictures\n", (unsigned)lists,
+               (unsigned)((bench_us() - t0) / 1000), (unsigned)pictures);
+        exit(0);
+    }
+}
+#else
+void __attribute__((noinline)) bench_mark(void) { __asm volatile("" ::: "memory"); }
+#endif
+
+int main(void) {
+    bench_load(bench_data, sizeof bench_data);
+    bench_start();                      // (list 1: the cart does this before its first list)
+    bench_mark();
+    for (;;) {
+        bench_list();
+        bench_mark();
+    }
+}
+
+#ifndef BENCH_HOST
+extern uint32_t __stack_top;
+void __attribute__((naked, noreturn)) _start(void) {
+    __asm volatile("ldr sp, =__stack_top\n bl main\n b .");
+}
+void *_sbrk(int n) { (void)n; return (void *)-1; }
+#endif

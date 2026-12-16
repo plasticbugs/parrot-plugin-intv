@@ -1,344 +1,390 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Parrot Cart
 //
-// Intellivision: Plays Intellivision games on the ColecoVision, with its own
+// Intellivision: Intellivision games on the ColecoVision, with its own
 // controllers as the Intellivision's.
 //
-// Made by tools/new-plugin.py, with USB game pads and the file the menu opens
-// it with (.int .bin .rom .zip). It builds and runs as it is, with each
-// feature on the TV, working. YOUR CODE marks where yours goes; take out what
-// you don't want to show. docs/features.md has the features,
-// sdk/firmware/revc/sdk/README.md the SDK.
-//
-// How a plugin runs. The cart has two cores:
-//
-//   core 1  is the cartridge: it answers every read the console makes,
-//           from a small Z80 program (the SDK's frame kernel) that runs one
-//           list of video and sound writes every TV frame and reports the
-//           controller. cvf_start() starts it; you never touch it again.
-//   core 0  is this file: one loop that never waits for long.
-#include <stdarg.h>
+// core 1 runs the frame kernel (the SDK's), core 0 this loop: each TV frame
+// the Intellivision (intv.c, MAME's intv driver in C) runs a frame, and its
+// STIC picture and AY-3-8914 go to the console's TMS9918 and SN76489
+// (intvcv.c).
 #include <stdio.h>
 #include <string.h>
 
 #include "pico/stdlib.h"
 
-#include "cvdiag.h"             // a crash becomes a note on the menu's bottom line
-#include "cvframes.h"           // the console: cvf_*
-#include "font8.h"              // the menu's 8x8 font, ASCII 32-95
-#include "gbkernel.h"           // made by the build: the frame kernel
-#include "handoff.h"            // made by the build: the ROM that parks the console between firmwares
-#include "cvinput.h"            // player 1: the console's controller and USB pad 1
-#include "cvusb.h"              // the USB port: pads
-#include "cvsd.h"               // the card: cvsd_*, and fsro.h's files and folders
+#include "cvdiag.h"
+#include "cvframes.h"
+#include "cvsd.h"
+#include "cvusb.h"
+#include "font8.h"
+#include "gbkernel.h"
+#include "handoff.h"
+#include "swzip.h"
 
-#define NAME "Intellivision"
-#define BY   "Parrot Cart"
+#include "cart.h"
+#include "cp1610.h"
+#include "intv.h"
+#include "intvcv.h"
 
-// ---- the screen: 24 rows of 28 characters -------------------------------------------------
-// Each thing shown has its row. say() fills a row; picture() shows the rows.
-// The font has capitals, digits and ! # & ' ( ) * + , - . / : ? _ (the rest
-// show as ?).
-enum {
-    ROW_TITLE = 1, ROW_BY = 2, ROW_STICK = 4, ROW_KEYPAD = 5, ROW_STICK2 = 6, ROW_USB = 8,
-    ROW_PAD = 10, ROW_FILE = 17, ROW_FILE_SIZE = 18, ROW_RESET = 22,
-};
-#define ROWS 24
-#define COLS 28                 // (the TV cuts the edges: 2 characters each side are left off)
-static char text[ROWS][COLS + 1];
-// (this picture is in one color; these are the console's numbers for them)
-enum { C_BLACK = 1, C_LGREEN = 3, C_LRED = 9, C_LYELLOW = 11, C_GRAY = 14, C_WHITE = 15 };
+#define HOME "/Intellivision"
 
-static void __attribute__((format(printf, 3, 4))) say(int row, uint8_t color, const char *fmt, ...) {
-    char s[64];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(s, sizeof s, fmt, ap);
-    va_end(ap);
+// ---- memory --------------------------------------------------------------------------------
+// The game in pool (64K bytes: the biggest No-Intro game has 48K). Before
+// the game starts, the picture encoder's 92 KB isn't used yet: the EXEC's
+// bytes and a zip file go there while they're read (scratch).
+#define POOL_WORDS 0x8000
+static uint16_t pool[POOL_WORDS];
+static uint8_t grom[0x800];
+static intv_cart_t cart;
+static cart_info_t info;
+static nescv_t enc;
+static uint8_t *const scratch = (uint8_t *)&enc;
+#define EXEC_AT 0                       // in scratch: the EXEC (8K)
+#define ZIP_AT  0x2000                  // and a zip file
+static uint8_t list[NESCV_LIST_MAX];
+static uint8_t band[8][256];          // a band of the text page
+
+// ---- messages: a page of text when there's no game to run ----------------------------------
+#define TEXT_ROWS 24
+static char text[TEXT_ROWS][33];
+
+static void say(int row, const char *s) {
     int i = 0;
-    for (; i < COLS && s[i]; i++) text[row][i] = s[i] >= 'a' && s[i] <= 'z' ? (char)(s[i] - 32) : s[i];   // the font is upper case
+    for (; i < 32 && s[i]; i++) text[row][i] = s[i] >= 'a' && s[i] <= 'z' ? (char)(s[i] - 32) : s[i];
     text[row][i] = 0;
-    (void)color;
 }
 
-static void leave_note(const char *s) {
-    cvf_note(s);                // the menu's bottom line when RESET takes the console back (32 characters at most)
-}
-
-// ---- player 1 ---------------------------------------------------------------------------
-static cvin_t in;
-static unsigned presses;
-
-static void player_step(void) {
-    cvin_update(&in);
-    const uint8_t pressed = cvin_pressed(&in);
-    const int key = cvin_key(&in);
-    // YOUR CODE: player 1. in.held (CVIN_UP, CVIN_FIRE_L ...) and in.key
-    // (0-9, CVIN_STAR, CVIN_HASH, -1) are what is down now; pressed and key
-    // what went down since the last step.
-    if (pressed || key >= 0) {
-        presses++;
-        static char note[33];
-        snprintf(note, sizeof note, "Intellivisio: %u presses", presses);
-        leave_note(note);
+// the text as a picture: white on dark blue, centred
+static void text_picture(uint64_t index) {
+    for (int r = 0; r < TEXT_ROWS; r++) {
+        const int n = (int)strlen(text[r]);
+        const int x0 = (32 - n) / 2;
+        for (int y = 0; y < 8; y++)
+            for (int c = 0; c < 32; c++) {
+                const int i = c - x0;
+                const char ch = i >= 0 && i < n ? text[r][i] : ' ';
+                const uint8_t bits = font8[(ch >= 32 && ch < 96 ? ch : '?') - 32][y];
+                for (int b = 0; b < 8; b++) band[y][c * 8 + b] = bits & (0x80 >> b) ? 15 : 4;
+            }
+        nescv_band(&enc, r, band[0], 256, NULL);
     }
-    const uint8_t h = in.held;
-    say(ROW_STICK, C_WHITE, "STICK %s%s%s%s FIRE %s%s", h & CVIN_UP ? "UP " : "", h & CVIN_DOWN ? "DOWN " : "",
-        h & CVIN_LEFT ? "LEFT " : "", h & CVIN_RIGHT ? "RIGHT " : "", h & CVIN_FIRE_L ? "L " : "", h & CVIN_FIRE_R ? "R" : "");
-    const char k = in.key < 0 ? '-' : in.key == CVIN_STAR ? '*' : in.key == CVIN_HASH ? '#' : (char)('0' + in.key);
-    say(ROW_KEYPAD, C_WHITE, "KEYPAD %c  PRESSES %u", k, presses);
+    nescv_band_done(&enc, index, 4);
 }
 
-// ---- player 2: the console's controller 2 -----------------------------------------------
-// The kernel reads it too (parrotcart_frames(... CONTROLLER2) in CMakeLists.txt),
-// which costs 179 Z80 cycles at the start of each list.
-static void player2_step(uint8_t joy, uint8_t fire, uint8_t lines) {
-    // YOUR CODE: player 2. Low means pressed: joy bits 0-3 up, right, down,
-    // left; fire bit 0 the left button, bit 1 the right; the keypad as
-    // cvin_decode_key() reads it (0-9, CVIN_STAR, CVIN_HASH, -1).
-    const int key = cvin_decode_key(lines);
-    const char k = key < 0 ? '-' : key == CVIN_STAR ? '*' : key == CVIN_HASH ? '#' : (char)('0' + key);
-    say(ROW_STICK2, C_WHITE, "PLAYER 2 %s%s%s%s%s%sKEY %c", joy & 1 ? "" : "UP ", joy & 4 ? "" : "DN ",
-        joy & 8 ? "" : "LT ", joy & 2 ? "" : "RT ", fire & 1 ? "" : "L ", fire & 2 ? "" : "R ", k);
+// ---- the loop's frame ----------------------------------------------------------------------
+static bool pending;                    // a list made, not taken yet
+static uint32_t seen;
+static size_t len;
+static uint32_t published, late_base, worst_us, slow_us;
+static uint64_t pictures;
+
+static void serve(void) {
+    cvf_task(time_us_32());
+    cvusb_task();
+    if (pending && cvf_publish(list, len)) {
+        pending = false;
+        published++;
+    }
 }
 
-// ---- the USB port -----------------------------------------------------------------------
-static void usb_step(void) {
-    const cvusb_mode_t mode = cvusb_mode();
-    say(ROW_USB, mode == CVUSB_HOST || mode == CVUSB_DEVICE ? C_WHITE : C_LYELLOW, "USB %s", cvusb_mode_name(mode));
+// Shows the text and waits for RESET (or the menu combo): a game that
+// can't start. note: the menu's bottom line.
+static void __attribute__((noreturn)) stop(const char *note) {
+    cvf_note(note);
+    nescv_init(&enc);                   // (scratch's things aren't wanted now)
+    uint64_t index = 1;
+    for (;;) {
+        serve();
+        if (pending || cvf_frames() == seen) continue;
+        seen = cvf_frames();
+        if (nescv_wants_picture(&enc)) text_picture(index++);
+        static const uint8_t quiet[] = {0x9F, 0xBF, 0xDF, 0xFF};
+        len = nescv_tv_frame(&enc, quiet, sizeof quiet, list);
+        pending = true;
+    }
 }
 
-// ---- USB game pads ----------------------------------------------------------------------
-// Buttons by where they are: S the bottom face button (B on a Nintendo pad),
-// E the right one, W the left, N the top.
-static const char *const BUTTON[GP_BUTTONS] = {"UP", "DN", "LT", "RT", "S", "E", "W", "N", "L", "R",
-                                               "ZL", "ZR", "-", "+", "HOME", "CAP", "L3", "R3"};
+// ---- the card ------------------------------------------------------------------------------
+static fs_t fs;
+static uint8_t sector[512];
 
-static void pads_step(void) {
-    for (int n = 0; n < CVUSB_PAD_MAX; n++) {
-        const int row = ROW_PAD + 3 * n;
-        const char *kind = cvusb_pad_kind(n);
-        gamepad_t p;
-        if (!cvusb_pad(n, &p)) {
-            say(row, C_GRAY, "PAD %d %s", n + 1, kind ? "STARTING" : "-");
-            say(row + 1, C_GRAY, "%s", "");
-            say(row + 2, C_GRAY, "%s", "");
-            continue;
+// a file's first `max` bytes into dst; the loop keeps serving the console
+static long read_file(fs_file_t *f, uint8_t *dst, size_t max) {
+    if (fs_open(&fs, f) != FS_OK) return -1;
+    const size_t n = f->size < max ? f->size : max;
+    for (size_t at = 0; at < n; at += 512) {
+        const uint32_t lba = fs_lba(&fs, (uint32_t)(at / 512));
+        if (!lba) return -1;
+        if (n - at >= 512) {
+            if (!cvsd_read(lba, dst + at)) return -1;
+        } else {
+            if (!cvsd_read(lba, sector)) return -1;
+            memcpy(dst + at, sector, n - at);
         }
-        // YOUR CODE: pad n. p.buttons: the GP_* held (gamepad.h); p.lx, p.ly,
-        // p.rx, p.ry: the sticks, -2048..2047, y up. Pad 1 is player 1 too.
-        char b[64] = "";
-        size_t at = 0;
-        for (int i = 0; i < GP_BUTTONS; i++)
-            if (p.buttons & 1u << i) at += (size_t)snprintf(b + at, sizeof b - at, "%s ", BUTTON[i]);
-        say(row, C_WHITE, "PAD %d %s", n + 1, kind ? kind : "");
-        say(row + 1, C_WHITE, "  %s", at ? b : "-");
-        say(row + 2, C_WHITE, "  L%+5d%+5d R%+5d%+5d", p.lx, p.ly, p.rx, p.ry);
+        serve();
     }
+    return (long)n;
 }
 
-// ---- the file it was opened with --------------------------------------------------------
-// Pressing A on one of its files (.int .bin .rom .zip) in the card's folders starts
-// the plugin with that file: the menu puts its path, and where it is on the
-// card, in the launch block (cvlaunch.h). Started from the Plugins page,
-// the block has no path. Open the file with cvsd_open_launched(), not by
-// its path, because a character outside ASCII is ? in the path.
-static fs_t open_fs;            // (static: the file system's structures are big)
-static fs_file_t open_f;
-static uint8_t open_sector[512];
+// A BIOS file: the menu's need k (firmware 1.11), else /BIOS/name, else the
+// home folder's. Checked by its size and CRC: a wrong one the menu gave is
+// handed back, so that it asks again next time.
+static bool load_bios(int k, const char *name, uint8_t *dst, size_t size, uint32_t crc, uint32_t crc2) {
+    fs_file_t f;
+    const bool need = cvsd_need(k, &f) != NULL;
+    bool found = need;
+    char path[64];
+    if (!found) {
+        strcpy(path, "/BIOS/");
+        strcat(path, name);
+        found = fs_find(&fs, path, &f) == FS_OK;
+    }
+    if (!found) {
+        strcpy(path, HOME "/");
+        strcat(path, name);
+        found = fs_find(&fs, path, &f) == FS_OK;
+    }
+    if (!found) return false;
+    bool ok = f.size == size && read_file(&f, dst, size) == (long)size;
+    if (ok) {
+        const uint32_t c = cart_crc32(0, dst, size);
+        ok = c == crc || c == crc2;
+    }
+    if (!ok && need) cvsd_need_bad(k);
+    return ok;
+}
 
-// Once, at the start: the card's start takes a second or so, with the
-// screen standing still.
-static void open_start(void) {
-    const cvl_t *b = cvf_launch();                      // the launch block, or NULL
+static bool ends(const char *s, const char *ext) {
+    const size_t n = strlen(s), m = strlen(ext);
+    if (n < m) return false;
+    for (size_t i = 0; i < m; i++) {
+        char a = s[n - m + i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+        if (a != ext[i]) return false;
+    }
+    return true;
+}
+
+// The game the menu opened us with, into the pool and the cart
+static void load_game(void) {
+    const cvl_t *b = cvf_launch();
     if (!b || !b->path[0]) {
-        say(ROW_FILE, C_GRAY, "FILE -");
-        say(ROW_FILE_SIZE, C_GRAY, "  PICK ONE IN THE MENU");
-        return;
+        say(10, "PICK A GAME IN");
+        say(11, HOME);
+        stop("Intellivision: no game");
     }
     const char *slash = strrchr(b->path, '/');
     const char *name = slash ? slash + 1 : b->path;
-    say(ROW_FILE, C_WHITE, "FILE %s", name);
-    static char note[33];
-    const int r = cvsd_open_launched(&open_fs, b, false, &open_f);    // false: it won't be written to
-    if (r != FS_OK) {
-        say(ROW_FILE_SIZE, C_LRED, "  %s", r == FS_EIO ? "THE CARD DIDN'T START" : "IT WON'T OPEN");
-        snprintf(note, sizeof note, "Can't open %.21s", name);
-        leave_note(note);
-        return;
+    fs_file_t f;
+    if (cvsd_open_launched(&fs, b, false, &f) != FS_OK) {
+        say(10, "THE CARD DIDN'T START");
+        stop("Intellivision: card error");
     }
-    // YOUR CODE: read the file. Sector k of it, 512 bytes, is at
-    // fs_lba(&open_fs, k) on the card (0 past its end). Here the first one
-    // is read. For a big file, read a few sectors a pass from the loop, so
-    // the loop keeps turning (the kit's examples/open-file).
-    const bool read = open_f.size == 0 || cvsd_read(fs_lba(&open_fs, 0), open_sector);
-    say(ROW_FILE_SIZE, read ? C_WHITE : C_LRED, "  %lu BYTES%s", (unsigned long)open_f.size, read ? "" : ", A READ FAILED");
-    snprintf(note, sizeof note, "Opened %.25s", name);
-    leave_note(note);
+    // the BIOS first: the menu's needs
+    const bool exec_ok = load_bios(0, "exec.bin", scratch + EXEC_AT, 0x2000, 0xcbce86f7, 0xea552a22);
+    const bool grom_ok = load_bios(1, "grom.bin", grom, sizeof grom, 0x683a4158, 0x683a4158);
+    if (!exec_ok || !grom_ok) {
+        say(8, "IT NEEDS THE INTELLIVISION'S");
+        say(9, "EXEC AND GROM IN /BIOS:");
+        say(11, exec_ok ? "" : "/BIOS/EXEC.BIN (8K)");
+        say(12, grom_ok ? "" : "/BIOS/GROM.BIN (2K)");
+        stop(exec_ok ? "Intellivision: no grom.bin" : "Intellivision: no exec.bin");
+    }
+    uint8_t *bytes = (uint8_t *)pool;
+    size_t n;
+    bool rom = ends(name, ".rom");
+    if (ends(name, ".zip")) {
+        // the zip in scratch, its biggest file inflated into the pool
+        if (f.size > sizeof enc - ZIP_AT) goto too_big;
+        uint8_t *zip = scratch + ZIP_AT;
+        if (read_file(&f, zip, f.size) != (long)f.size) goto unreadable;
+        swzip_entry_t e, best = {0};
+        for (int i = 0; swzip_entry(zip, f.size, i, &e); i++)
+            if (e.usize > best.usize) best = e;
+        if (!best.data || best.usize == 0) goto bad;
+        if (best.usize > sizeof pool) goto too_big;
+        if (best.method == 0)
+            memmove(bytes, best.data, best.usize);
+        else if (!swzip_read(&best, bytes))
+            goto bad;
+        n = best.usize;
+        rom = n > 3 && bytes[0] == 0xa8 && (bytes[1] ^ bytes[2]) == 0xff;
+    } else {
+        if (f.size > sizeof pool) goto too_big;
+        if (read_file(&f, bytes, f.size) != (long)f.size) goto unreadable;
+        n = f.size;
+    }
+    switch (cart_load(&cart, pool, n, POOL_WORDS, rom, &info)) {
+    case CART_OK: return;
+    case CART_TOO_BIG: goto too_big;
+    case CART_BIOS:
+        say(10, "THAT'S A BIOS FILE,");
+        say(11, "NOT A GAME");
+        stop("Intellivision: a BIOS file");
+    default: goto bad;
+    }
+too_big:
+    say(10, "THE GAME IS TOO BIG");
+    stop("Intellivision: too big");
+unreadable:
+    say(10, "THE GAME WON'T READ");
+    stop("Intellivision: read error");
+bad:
+    say(10, "IT ISN'T AN INTELLIVISION GAME");
+    stop("Intellivision: not a game");
 }
 
-// ---- the step: every TV frame -----------------------------------------------------------
-static void step(void) {
-    player_step();
-    usb_step();
-    pads_step();
-    // YOUR CODE: your plugin's step
+// ---- the controllers -----------------------------------------------------------------------
+// The console's stick: 8 of the disc's 16 directions. Fire buttons: left the
+// top side buttons, right the lower left one, both together the lower right.
+// The keypad: 1-9 and 0 as they are, * clear and # enter.
+static const uint16_t disc8[16] = {
+    // index: up 1, right 2, down 4, left 8 (pressed); opposites cancel
+    0,      0x8000, 0x0800, 0x2000, 0x0080, 0,      0x0200, 0x0800,
+    0x0008, 0x0002, 0,      0x8000, 0x0020, 0x0008, 0x0080, 0,
+};
+static uint16_t key_bits(int key) {
+    static const uint16_t k[12] = {0x0020, 0x8000, 0x4000, 0x2000, 0x1000, 0x0800, 0x0400, 0x0200, 0x0100, 0x0080,
+                                   0x0040, 0x0010};   // 0-9, * (clear), # (enter)
+    return key >= 0 && key < 12 ? k[key] : 0;
 }
 
-// ---- the picture ------------------------------------------------------------------------
-// The frame kernel sets up Graphics II: 768 names at $1800 say which tile
-// is at each 8x8 place, and each third of the screen has its own 256 tiles:
-// patterns at $0000, colors at $2000, 8 bytes a tile. Here tiles 32-95 are
-// the font, in each third, and a place's name is its character.
-//
-// want[] is the video memory the plugin wants and shown[] what the console
-// will hold once the lists sent so far have run. Each frame's list carries
-// as many of the bytes that differ as fit in its time (the kit's examples/frames).
-#define NAMES    0x1800
-#define SPRITES  0x1B00         // (the sprites' tables, to $1FFF: not written)
-#define COLORS   0x2000
-#define VRAM_END 0x3800
-static uint8_t want[VRAM_END], shown[VRAM_END];
-
-static void picture_start(void) {
-    for (int third = 0; third < 3; third++)
-        for (int ch = 32; ch < 96; ch++)
-            for (int r = 0; r < 8; r++) {
-                const int i = third * 0x800 + ch * 8 + r;
-                want[i] = font8[ch - 32][r];
-                want[COLORS + i] = 0xF0 | C_BLACK;      // white on black
-                shown[i] = (uint8_t)~want[i];           // what the console has there isn't known: send it
-                shown[COLORS + i] = (uint8_t)~want[COLORS + i];
-            }
-    memset(shown + NAMES, 0xFF, 768);
+static uint16_t side_bits(bool l, bool r) {
+    if (l && r) return 0x0002;          // lower right
+    return (uint16_t)((l ? 0x0008 : 0) | (r ? 0x0004 : 0));
 }
 
-// The whole picture, every frame
-static void picture(void) {
-    // YOUR CODE: your picture. This one is the rows of text.
-    for (int r = 0; r < ROWS; r++) {
-        const int n = (int)strlen(text[r]);
-        for (int col = 0; col < 32; col++) {
-            const int i = col - 2;                      // two places each side: the TV cuts the edges
-            const char ch = i >= 0 && i < n ? text[r][i] : ' ';
-            want[NAMES + 32 * r + col] = (uint8_t)(ch >= 32 && ch < 96 ? ch : '?');
-        }
+static int decode_key(uint8_t lines) {
+    static const int8_t key[16] = {-1, 8, 4, 5, -1, 7, 11, 2, -1, 10, 0, 9, 3, 1, 6, -1};
+    return key[lines & 15];
+}
+
+// A USB pad: its left stick 16 ways (the d-pad 8). The bottom face button
+// is the top side buttons, the right one the lower left, the left one the
+// lower right, the top one enter. Start is enter too, Select clear, L
+// clear and R 0. (Select and Start held 2 seconds is the menu's way back.)
+static void pad_bits(int n, uint16_t *keypad, uint16_t *disc) {
+    gamepad_t p;
+    if (!cvusb_pad(n, &p)) return;
+    const int lx = p.lx, ly = p.ly;
+    if (lx * lx + ly * ly > 900 * 900) {
+        static const uint16_t dir16[16] = {0x8000, 0x4000, 0x2000, 0x1000, 0x0800, 0x0400, 0x0200, 0x0100,
+                                           0x0080, 0x0040, 0x0020, 0x0010, 0x0008, 0x0004, 0x0002, 0x0001};
+        const int ax = lx < 0 ? -lx : lx, ay = ly < 0 ? -ly : ly;
+        // its angle from the y axis in 16ths of a turn, in the quadrant:
+        // tan(11.25) 0.199, tan(33.75) 0.668, tan(56.25) 1.497, tan(78.75) 5.027
+        const int s = ax * 1000 < ay * 199 ? 0 : ax * 1000 < ay * 668 ? 1 : ax * 1000 < ay * 1497 ? 2 : ax * 1000 < ay * 5027 ? 3 : 4;
+        int d;                          // 0 up, 4 right, 8 down, 12 left (y is up)
+        if (lx >= 0 && ly >= 0) d = s;
+        else if (lx >= 0) d = 8 - s;
+        else if (ly < 0) d = 8 + s;
+        else d = (16 - s) & 15;
+        *disc |= dir16[d];
+    } else {
+        const uint32_t b = p.buttons;
+        *disc |= disc8[(b & GP_UP ? 1 : 0) | (b & GP_RIGHT ? 2 : 0) | (b & GP_DOWN ? 4 : 0) | (b & GP_LEFT ? 8 : 0)];
+    }
+    *keypad |= side_bits(p.buttons & GP_SOUTH, p.buttons & GP_EAST);
+    if (p.buttons & GP_WEST) *keypad |= 0x0002;
+    if (p.buttons & GP_NORTH) *keypad |= 0x0010;
+    if (p.buttons & (GP_L | GP_MINUS)) *keypad |= 0x0040;
+    if (p.buttons & GP_PLUS) *keypad |= 0x0010;
+    if (p.buttons & GP_R) *keypad |= 0x0020;
+}
+
+static void controllers(void) {
+    uint8_t joy, fire, key;
+    for (int c = 0; c < 2; c++) {
+        if (c == 0)
+            cvf_input(&joy, &fire, &key);
+        else
+            cvf_input2(&joy, &fire, &key);
+        uint16_t keypad = (uint16_t)(key_bits(decode_key(key)) | side_bits(!(fire & 1), !(fire & 2)));
+        uint16_t disc = disc8[~joy & 15];
+        pad_bits(c, &keypad, &disc);
+        // controller 1 is the Intellivision's left (port B), 2 its right (port A)
+        intv.ctrl[c == 0 ? 1 : 0] = intv_ctrl_code(keypad, disc);
     }
 }
 
-// What each command costs in Z80 cycles (gbkernel.asm's header)
-#define FRAME_T     (262 * 228)
-#define BLANK_T     (70 * 228)
-#define BLANK_LIMIT (BLANK_T - 2000)    // the first part must end inside the blank...
-#define LIST_LIMIT  (FRAME_T - 4000)    // ...and the list well inside the frame
-#define RUN_T       106
-#define PSG_T(n)    (75 + 52 * (n))     // with the ~29 T the sound chip holds the Z80 for at each byte
-#define END_T       54
-static uint8_t list[CVF_LIST_MAX];
-static size_t len;
-static uint32_t cost, cursor;
-
-// The bytes of want[] that differ from shown[], as runs, until `limit`
-// cycles are used up at per_byte cycles a byte. Everything in a list must
-// be safe to run twice: with nothing new, the console runs the last again.
-static void diff(uint32_t limit, uint32_t per_byte) {
-    for (uint32_t scanned = 0; scanned < VRAM_END;) {
-        if (cursor == SPRITES) cursor = COLORS;
-        const uint32_t i = cursor, end = i < NAMES ? NAMES : i < SPRITES ? SPRITES : VRAM_END;
-        if (want[i] == shown[i]) {
-            cursor = (cursor + 1) % VRAM_END;
-            scanned++;
-            continue;
-        }
-        if (cost + RUN_T + per_byte > limit) return;
-        // a run from here: up to 255 bytes, to the table's end, while the
-        // time lasts, stopping at 4 bytes in a row that are right already
-        uint32_t n = 0, same = 0;
-        while (n < 255 && i + n < end && cost + RUN_T + per_byte * (n + 1) <= limit) {
-            same = want[i + n] == shown[i + n] ? same + 1 : 0;
-            if (same == 4) break;
-            n++;
-        }
-        n -= same == 4 ? 3 : same;                      // not the right ones at its end
-        list[len++] = 1;
-        list[len++] = (uint8_t)i;
-        list[len++] = (uint8_t)(i >> 8 | 0x40);
-        list[len++] = (uint8_t)n;
-        memcpy(list + len, want + i, n);
-        memcpy(shown + i, want + i, n);                 // it will be so, once this list has run
-        len += n;
-        cost += RUN_T + per_byte * n;
-        cursor = (i + n) % VRAM_END;
-        scanned += n;
-    }
+static void note(uint32_t pics) {
+    const uint32_t frames = cvf_frames() - late_base;
+    const uint32_t late = frames > published + 1 ? frames - published - 1 : 0;
+    char s[40];
+    snprintf(s, sizeof s, "INTV %u/s %uL %u.%ums", (unsigned)pics, (unsigned)late, (unsigned)(slow_us / 1000),
+             (unsigned)(slow_us / 100 % 10));
+    cvf_note(s);
 }
 
-// ---- the sound ----------------------------------------------------------------------------
-// The sound chip's ten bytes: tone low, tone high and volume for voices 0
-// to 2, then the noise's volume (a volume's low 4 bits: 0 loudest, 15 off).
-// Every list carries all of them, changed or not. Now and then the console
-// reads a byte from the cart wrong, and a register written only once would
-// keep the wrong value, a drone, until RESET.
-static uint8_t psg[10] = {0x80, 0x00, 0x9F, 0xA0, 0x00, 0xBF, 0xC0, 0x00, 0xDF, 0xFF};   // all off
-
-static void sound(void) {
-    // YOUR CODE: your sound, into psg[]. Make it about as loud as an
-    // ordinary ColecoVision cartridge (docs/testing.md, "How loud").
-    list[len++] = 2;
-    list[len++] = sizeof psg;
-    memcpy(list + len, psg, sizeof psg);
-    len += sizeof psg;
-    cost += PSG_T(sizeof psg);
+#ifdef INTV_MODEL_DUMP
+// Mac tests only (test/intv/plugin-compare.sh): each Intellivision frame as
+// tools/mame-compare's dump has it, for a compare of the plugin, its
+// controls and all, with MAME. INTV_DUMP names the file; INTV_STOP=N stops
+// the Intellivision after frame N, so the console's picture settles on it.
+#include <stdlib.h>
+#include "mame_compare.h"
+static FILE *dump_file;
+static uint32_t stop_at, dumped;
+static void dump_hook(void) {
+    mc_begin(dump_file, "INFR", ++dumped);
+    for (int i = 0; i < 8; i++) mc_u16(dump_file, cp1610.r[i]);
+    mc_bytes(dump_file, intv.ram8, 256);
+    for (int i = 0; i < 352; i++) mc_u16(dump_file, intv.ram16[i]);
+    intv_stic_dump_t d;
+    intv_stic_dump(&d);
+    mc_entries(dump_file, d.regs, 4, 0x33);
+    mc_bytes(dump_file, d.gram, 512);
+    fflush(dump_file);
 }
-
-// ---- the start, and the loop ------------------------------------------------------------
-static void rows_start(void) {
-    say(ROW_TITLE, C_LYELLOW, "%s", NAME);
-    say(ROW_BY, C_GRAY, "BY %s", BY);
-    say(ROW_RESET, C_GRAY, "RESET: BACK TO THE MENU");
+static void dump_start(void) {
+    const char *path = getenv("INTV_DUMP"), *stop = getenv("INTV_STOP");
+    if (path && (dump_file = fopen(path, "wb")) != NULL) intv_frame_hook = dump_hook;
+    stop_at = stop ? (uint32_t)atoi(stop) : 0;
+    fprintf(stderr, "intv: starts at TV frame %u\n", (unsigned)cvf_frames());
 }
+#define DUMP_START() dump_start()
+#define STOPPED() (stop_at && intv.frames >= stop_at)
+#else
+#define DUMP_START() do { } while (0)
+#define STOPPED() false
+#endif
 
 int main(void) {
-    // First thing: the console is parked, waiting for a cartridge to appear.
     static const cvf_config_t cfg = {gbkernel_bin, GBKERNEL_BIN_LEN, handoff_bin, HANDOFF_BIN_LEN};
     cvf_start(&cfg);
     cvd_start();
-    picture_start();
-    cvin_init(&in);
-    leave_note(NAME);
-    rows_start();
-    open_start();
-    cvusb_start();              // after the kernel's start: a host, for what is plugged into the hub
+    cvf_note("Intellivision");
+    cvusb_start();
+    intvcv_init();
 
-    // YOUR CODE: set up your plugin here
-
-    bool pending = false;       // a list is made and not taken yet
-    uint32_t seen = 0;
+    load_game();
+    intv_power(scratch + EXEC_AT, grom, &cart);
+    nescv_init(&enc);
+    late_base = cvf_frames();
+    published = 0;
+    DUMP_START();
+    uint32_t last_note = 0, last_pictures = 0;
     for (;;) {
-        const uint32_t t = time_us_32();
-        // Every pass: is the console still on, has RESET been pressed? On
-        // RESET this doesn't return: the cart goes back to the menu.
-        cvf_task(t);
-        cvusb_task();           // every pass: the USB port's work (it never waits)
-        // Never drop a list: shown[] already counts on it. Offer it until it is taken.
-        if (pending && cvf_publish(list, len)) pending = false;
+        serve();
         if (pending || cvf_frames() == seen) continue;
-        seen = cvf_frames();                            // a TV frame has started: make the list for the next
-        uint8_t joy, fire, key;
-        cvf_input(&joy, &fire, &key);                   // the controller, as the console read it this frame
-        cvin_frame(&in, joy, fire, key);
-        cvf_input2(&joy, &fire, &key);                  // controller 2, the same way
-        player2_step(joy, fire, key);
-        step();
-        picture();
-        len = 0;
-        cost = 660;                                     // the kernel's own start of a frame (480, and 179 for controller 2)
-        sound();                                        // the whole sound chip, every list
-        diff(BLANK_LIMIT, 23);                          // the blank part: 23 cycles a byte
-        list[len++] = 0;
-        cost += END_T;
-        diff(LIST_LIMIT, 31);                           // while the picture is drawn: 31
-        list[len++] = 0;
+        seen = cvf_frames();
+        const uint32_t t0 = time_us_32();
+        controllers();
+        if (!STOPPED()) intv_frame();
+        if (nescv_wants_picture(&enc)) intvcv_picture(&enc, ++pictures);
+        uint8_t psg[AY2SN_OUT_MAX];
+        const int npsg = intvcv_sound(psg);
+        len = nescv_tv_frame(&enc, psg, npsg, list);
         pending = true;
+        const uint32_t us = time_us_32() - t0;
+        if (us > worst_us) worst_us = us;
+        if (seen - last_note >= 120) {      // every 2 seconds: the note, and the slowest frame since
+            last_note = seen;
+            slow_us = worst_us;
+            worst_us = 0;
+            note((uint32_t)(pictures - last_pictures + 1) / 2);
+            last_pictures = (uint32_t)pictures;
+        }
     }
 }

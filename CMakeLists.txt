@@ -17,7 +17,13 @@ set(BUILD_EPOCH 1797379200)
 set(CMAKE_C_COMPILER_LAUNCHER ${CMAKE_COMMAND} -E env SOURCE_DATE_EPOCH=${BUILD_EPOCH})
 set(CMAKE_CXX_COMPILER_LAUNCHER ${CMAKE_COMMAND} -E env SOURCE_DATE_EPOCH=${BUILD_EPOCH})
 
-add_executable(intellivision src/main.c)
+add_executable(intellivision src/main.c src/intv.c src/intvcv.c src/cart.c)
+# the picture (lib/nescv, LGPL 2.1), the sound (lib/ay2sn) and zip files
+target_sources(intellivision PRIVATE ${PARROTCART_DIR}/lib/nescv/nescv.c ${PARROTCART_DIR}/lib/ay2sn/ay2sn.c
+               ${PARROTCART_SDK}/sdk/swzip.c)
+set_source_files_properties(${PARROTCART_DIR}/lib/nescv/nescv.c src/intv.c src/intvcv.c
+    PROPERTIES COMPILE_OPTIONS "-O3;-fno-data-sections")
+target_compile_definitions(intellivision PRIVATE NESCV_FAST_KEYS)
 parrotcart_frames(intellivision CONTROLLER2)   # a whole picture every TV frame: the frame kernel,
                                   # reading the console's controller 2 too (cvf_input2)
 
@@ -36,4 +42,5 @@ cvcart_features(intellivision PADS CARD)
 # is the release's tag without its v.
 cvcart_plugin(intellivision ID parrotcart.intv NAME "Intellivision" VERSION 0.1.0 BY "Parrot Cart"
               ICON src/icon.txt README README.md FILE INTV.CVP
-              HOME /Intellivision OPENS .int .bin .rom .zip FILE_ICON src/file_icon.txt)
+              HOME /Intellivision OPENS .int .bin .rom .zip FILE_ICON src/file_icon.txt
+              NEEDS /BIOS/exec.bin /BIOS/grom.bin)
