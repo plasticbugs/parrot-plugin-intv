@@ -30,10 +30,12 @@
 #define HOME "/Intellivision"
 
 // ---- memory --------------------------------------------------------------------------------
-// The game in pool (64K bytes: the biggest No-Intro game has 48K). Before
-// the game starts, the picture encoder's 92 KB isn't used yet: the EXEC's
-// bytes and a zip file go there while they're read (scratch).
-#define POOL_WORDS 0x8000
+// The game in pool, and after it the ECS's ROM for a game that needs it
+// (72K bytes: the biggest No-Intro game has 48K, and World Series Major
+// League Baseball's 48K and the ECS's 24K are the most). Before the game
+// starts, the picture encoder's 92 KB isn't used yet: the EXEC's bytes and
+// a zip file go there while they're read (scratch).
+#define POOL_WORDS 0x9000
 static uint16_t pool[POOL_WORDS];
 static uint8_t grom[0x800];
 static intv_cart_t cart;
@@ -48,6 +50,7 @@ static uint8_t band[8][256];          // a band of the text page
 // ---- messages: a page of text when there's no game to run ----------------------------------
 #define TEXT_ROWS 24
 static char text[TEXT_ROWS][33];
+static uint8_t text_colour[TEXT_ROWS];  // the console's colour (0: white)
 
 static void say(int row, const char *s) {
     int i = 0;
@@ -55,17 +58,18 @@ static void say(int row, const char *s) {
     text[row][i] = 0;
 }
 
-// the text as a picture: white on dark blue, centred
+// the text as a picture: on dark blue, centred
 static void text_picture(uint64_t index) {
     for (int r = 0; r < TEXT_ROWS; r++) {
         const int n = (int)strlen(text[r]);
         const int x0 = (32 - n) / 2;
+        const uint8_t ink = text_colour[r] ? text_colour[r] : 15;
         for (int y = 0; y < 8; y++)
             for (int c = 0; c < 32; c++) {
                 const int i = c - x0;
                 const char ch = i >= 0 && i < n ? text[r][i] : ' ';
                 const uint8_t bits = font8[(ch >= 32 && ch < 96 ? ch : '?') - 32][y];
-                for (int b = 0; b < 8; b++) band[y][c * 8 + b] = bits & (0x80 >> b) ? 15 : 4;
+                for (int b = 0; b < 8; b++) band[y][c * 8 + b] = bits & (0x80 >> b) ? ink : 4;
             }
         nescv_band(&enc, r, band[0], 256, NULL);
     }
@@ -89,9 +93,20 @@ static void serve(void) {
 }
 
 // Shows the text and waits for RESET (or the menu combo): a game that
-// can't start. note: the menu's bottom line.
+// can't start. note: the menu's bottom line. The page has the plugin's
+// name and the controls too.
 static void __attribute__((noreturn)) stop(const char *note) {
     cvf_note(note);
+    say(2, "INTELLIVISION");
+    text_colour[2] = 11;
+    static const char *const controls[] = {
+        "STICK: THE DISC", "LEFT FIRE: TOP BUTTONS", "RIGHT FIRE: LOWER LEFT BUTTON",
+        "BOTH FIRES: LOWER RIGHT BUTTON", "*: CLEAR   #: ENTER", "", "RESET: BACK TO THE MENU",
+    };
+    for (int i = 0; i < 7; i++) {
+        say(15 + i, controls[i]);
+        text_colour[15 + i] = 7;
+    }
     nescv_init(&enc);                   // (scratch's things aren't wanted now)
     uint64_t index = 1;
     for (;;) {
@@ -127,12 +142,13 @@ static long read_file(fs_file_t *f, uint8_t *dst, size_t max) {
     return (long)n;
 }
 
-// A BIOS file: the menu's need k (firmware 1.11), else /BIOS/name, else the
-// home folder's. Checked by its size and CRC: a wrong one the menu gave is
-// handed back, so that it asks again next time.
+// A BIOS file: the menu's need k (firmware 1.11; k -1 for a file that
+// isn't a need), else /BIOS/name, else the home folder's. Checked by its
+// size and CRC: a wrong one the menu gave is handed back, so that it asks
+// again next time.
 static bool load_bios(int k, const char *name, uint8_t *dst, size_t size, uint32_t crc, uint32_t crc2) {
     fs_file_t f;
-    const bool need = cvsd_need(k, &f) != NULL;
+    const bool need = k >= 0 && cvsd_need(k, &f) != NULL;
     bool found = need;
     char path[64];
     if (!found) {
@@ -153,6 +169,16 @@ static bool load_bios(int k, const char *name, uint8_t *dst, size_t size, uint32
     }
     if (!ok && need) cvsd_need_bad(k);
     return ok;
+}
+
+// The ECS's ROM (24K): ECS.bin, or MAME's three files (intv_ecs.zip's)
+static bool load_ecs(uint8_t *e) {
+    if (load_bios(-1, "ecs.bin", e, 0x6000, 0xea790a06, 0xea790a06)) return true;
+    static const char *const part[3] = {"ecs_rom.20", "ecs_rom.70", "ecs_rom.e0"};
+    static const uint32_t crc[3] = {0x5f9d05e5, 0x46bb1f48, 0xc2ebcd90};
+    for (int i = 0; i < 3; i++)
+        if (!load_bios(-1, part[i], e + 0x2000 * i, 0x2000, crc[i], crc[i])) return false;
+    return true;
 }
 
 static bool ends(const char *s, const char *ext) {
@@ -183,7 +209,8 @@ static void load_game(void) {
     }
     // the BIOS first: the menu's needs
     const bool exec_ok = load_bios(0, "exec.bin", scratch + EXEC_AT, 0x2000, 0xcbce86f7, 0xea552a22);
-    const bool grom_ok = load_bios(1, "grom.bin", grom, sizeof grom, 0x683a4158, 0x683a4158);
+    const bool grom_ok = load_bios(1, "grom.bin", grom, sizeof grom, 0x683a4158, 0x683a4158) ||
+                         load_bios(-1, "ro-3-9503-003.u21", grom, sizeof grom, 0x683a4158, 0x683a4158);
     if (!exec_ok || !grom_ok) {
         say(8, "IT NEEDS THE INTELLIVISION'S");
         say(9, "EXEC AND GROM IN /BIOS:");
@@ -216,7 +243,21 @@ static void load_game(void) {
         n = f.size;
     }
     switch (cart_load(&cart, pool, n, POOL_WORDS, rom, &info)) {
-    case CART_OK: return;
+    case CART_OK:
+        if (info.ecs) {
+            // the ECS's ROM (12K words, high byte first) after the game's
+            const size_t at = (info.words + 255) & ~(size_t)255;
+            if (at + 0x3000 > POOL_WORDS) goto too_big;
+            uint8_t *e = (uint8_t *)(pool + at);
+            if (!load_ecs(e)) {
+                say(9, "THIS GAME NEEDS THE ECS:");
+                say(11, "/BIOS/ECS.BIN (24K)");
+                stop("Intellivision: no ECS.bin");
+            }
+            for (size_t i = 0; i < 0x3000; i++) pool[at + i] = (uint16_t)(e[2 * i] << 8 | e[2 * i + 1]);
+            cart.ecs = pool + at;
+        }
+        return;
     case CART_TOO_BIG: goto too_big;
     case CART_BIOS:
         say(10, "THAT'S A BIOS FILE,");
@@ -293,7 +334,36 @@ static void pad_bits(int n, uint16_t *keypad, uint16_t *disc) {
     if (p.buttons & GP_R) *keypad |= 0x0020;
 }
 
+// The ECS's keyboard from a USB keyboard: each key's row (MAME's ROW.0-6,
+// which port A's bit picks) and its bit there. Backspace is the left arrow.
+static const struct { uint8_t usage, row, bit; } ecs_keys[] = {
+    {0x28, 0, 0x40}, {0x27, 0, 0x20}, {0x29, 0, 0x10}, {0x13, 0, 0x08}, {0x33, 0, 0x04}, {0x37, 0, 0x02},
+    {0x50, 0, 0x01}, {0x2a, 0, 0x01},
+    {0x0f, 1, 0x80}, {0x12, 1, 0x40}, {0x25, 1, 0x20}, {0x26, 1, 0x10}, {0x0c, 1, 0x08}, {0x0e, 1, 0x04},
+    {0x10, 1, 0x02}, {0x36, 1, 0x01},
+    {0x0d, 2, 0x80}, {0x18, 2, 0x40}, {0x23, 2, 0x20}, {0x24, 2, 0x10}, {0x1c, 2, 0x08}, {0x0b, 2, 0x04},
+    {0x05, 2, 0x02}, {0x11, 2, 0x01},
+    {0x0a, 3, 0x80}, {0x17, 3, 0x40}, {0x21, 3, 0x20}, {0x22, 3, 0x10}, {0x15, 3, 0x08}, {0x09, 3, 0x04},
+    {0x06, 3, 0x02}, {0x19, 3, 0x01},
+    {0x07, 4, 0x80}, {0x08, 4, 0x40}, {0x1f, 4, 0x20}, {0x20, 4, 0x10}, {0x1a, 4, 0x08}, {0x16, 4, 0x04},
+    {0x1d, 4, 0x02}, {0x1b, 4, 0x01},
+    {0x04, 5, 0x80}, {0xe0, 5, 0x40}, {0xe4, 5, 0x40}, {0x4f, 5, 0x20}, {0x1e, 5, 0x10}, {0x14, 5, 0x08},
+    {0x52, 5, 0x04}, {0x51, 5, 0x02}, {0x2c, 5, 0x01},
+    {0xe1, 6, 0x80}, {0xe5, 6, 0x80},
+};
+
+static void keyboard(void) {
+    cvkey_t k;
+    while (cvusb_key(&k))
+        for (size_t i = 0; i < sizeof ecs_keys / sizeof ecs_keys[0]; i++)
+            if (ecs_keys[i].usage == k.usage) {
+                if (k.down) intv.keys[ecs_keys[i].row] &= (uint8_t)~ecs_keys[i].bit;
+                else intv.keys[ecs_keys[i].row] |= ecs_keys[i].bit;
+            }
+}
+
 static void controllers(void) {
+    keyboard();
     uint8_t joy, fire, key;
     for (int c = 0; c < 2; c++) {
         if (c == 0)
@@ -356,9 +426,9 @@ int main(void) {
     cvd_start();
     cvf_note("Intellivision");
     cvusb_start();
-    intvcv_init();
 
     load_game();
+    intvcv_init(cart.ecs != NULL);
     intv_power(scratch + EXEC_AT, grom, &cart);
     nescv_init(&enc);
     late_base = cvf_frames();

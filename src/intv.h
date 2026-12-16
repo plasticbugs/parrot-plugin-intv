@@ -39,6 +39,12 @@ typedef struct {
     const uint16_t *page[256];
     const uint16_t *page_f0_1[16];   // WSMLB's second ROM page at $F000 (ECS bank switching)
     int type;                   // INTV_STD ...: the cart's RAM, as MAME's slot types
+    // The ECS (MAME's intvecs): its ROM's 12K words (the file's three 4K
+    // parts, for $2000, $7000 and $E000), or NULL for an Intellivision
+    // without it. With the ECS the board is MAME's intvecs, the cart in the
+    // ECS's slot, and the Intellivoice's status reads as ready (it isn't
+    // emulated: its speech is silent).
+    const uint16_t *ecs;
 } intv_cart_t;
 
 // ---- the board ---------------------------------------------------------------------------
@@ -55,6 +61,14 @@ typedef struct {
     uint8_t backtab_row;
     bool reset_vector;          // m_maincpu_reset: the next IAB read is the reset vector
     uint32_t frames;            // VBLANKs so far
+    // the ECS
+    uint16_t ecs_ram[0x800];    // $4000-$47FF, 8 bits wide
+    uint8_t ay2[16];            // its AY-3-8914, as ay[]
+    uint32_t env2_restarts;
+    uint8_t ay2_porta;          // port A's output: the keyboard's columns (0xFF none)
+    uint8_t ay2_enable;         // register 7 as last acted on
+    uint8_t ecs_bank[16];       // the pages at $2000, $7000, $E000, $F000 (MAME's m_bank_base)
+    uint8_t keys[8];            // the ECS keyboard's rows (MAME's ROW.0-6), bits low = pressed
 } intv_t;
 
 extern intv_t intv;

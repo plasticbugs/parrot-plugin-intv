@@ -13,8 +13,9 @@
 //   ~/armcount-venv/bin/python3 tools/armcount/armcount.py /tmp/intv-bench.elf
 //       --load bench_exec=exec.bin --load bench_grom=grom.bin
 //       --load bench_data=GAME.zip --load bench_script=script.txt --lists 3600 --from 2
+//       [--load bench_ecs=ECS.bin]
 //
-// (each one command). The script is test/intv's (mkcart.py's MAME lines:
+// (each one command). With bench_ecs loaded, the board has the ECS. The script is test/intv's (mkcart.py's MAME lines:
 // "FRAME lkey|ldisc|rkey|rdisc HEX"), so a bench plays what a compare
 // played. test/intv/bench.sh runs it.
 #include <stdint.h>
@@ -29,9 +30,10 @@
 
 uint8_t bench_exec[0x2000], bench_grom[0x800];
 uint8_t bench_data[0x10000];            // the game: a zip, or the .int itself
+uint8_t bench_ecs[0x6000];              // the ECS's ROM, or all zero for none
 char bench_script[65536];
 
-static uint16_t pool[0x8000];
+static uint16_t pool[0x8000], ecs[0x3000];
 static intv_cart_t cart;
 static nescv_t enc;
 static uint8_t list[NESCV_LIST_MAX];
@@ -49,7 +51,8 @@ static void inputs_to(unsigned frame) {
         while (*e && *e != ' ') e++;
         const uint16_t v = (uint16_t)strtoul(e, &e, 16);
         const int c = side == 'l' ? 1 : 0;      // intv.ctrl[1] is the left controller
-        if (what == 'k') keypad[c] = v;
+        if (side == 'k') intv.keys[what - '0'] = (uint8_t)~v;     // kb0 .. kb6: the ECS keyboard
+        else if (what == 'k') keypad[c] = v;
         else disc[c] = v;
         ev = strchr(e, '\n') ? strchr(e, '\n') + 1 : e + strlen(e);
     }
@@ -71,9 +74,13 @@ static void bench_start(void) {
     }
     cart_info_t info;
     cart_load(&cart, pool, n, sizeof pool / 2, false, &info);
+    if (bench_ecs[0] | bench_ecs[1]) {
+        for (int i = 0; i < 0x3000; i++) ecs[i] = (uint16_t)(bench_ecs[2 * i] << 8 | bench_ecs[2 * i + 1]);
+        cart.ecs = ecs;
+    }
     intv_power(bench_exec, bench_grom, &cart);
     nescv_init(&enc);
-    intvcv_init();
+    intvcv_init(cart.ecs != NULL);
 }
 
 static void bench_list(void) {

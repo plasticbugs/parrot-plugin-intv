@@ -4,12 +4,15 @@
 // host.c -- the board (src/intv.c, src/cart.c) on the Mac, for a compare
 // with MAME's intv driver (tools/mame-compare, test/intv/intv.desc):
 //
-//   host -exec exec.bin -grom grom.bin -game GAME.int [-frames N]
-//        [-script FILE] [-dump FILE] [-pix FILE] [-pixevery N] [-ppm PREFIX]
-//        [-ppmevery N]
+//   host -exec exec.bin -grom grom.bin -game GAME.int [-ecs ECS.bin]
+//        [-frames N] [-script FILE] [-dump FILE] [-pix FILE] [-pixevery N]
+//        [-ppm PREFIX] [-ppmevery N]
+//
+// With -ecs the board has the ECS (MAME's intvecs).
 //
 // The script's names: lkey, ldisc (the left controller), rkey, rdisc (the
-// right): the keypad's and disc's bits as test/intv/intv.desc gives them.
+// right): the keypad's and disc's bits as test/intv/intv.desc gives them;
+// kb0 .. kb6: the ECS keyboard's rows (test/intv/intvecs.desc).
 // -ppm writes the 189 x 240 picture MAME shows as PREFIX-NNNNN.ppm.
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,6 +52,7 @@ static void full_picture(uint32_t *out) {
 }
 
 static FILE *dump, *pix;
+static bool ecs;
 static int pixevery, ppmevery;
 static const char *ppm;
 static uint32_t frame;
@@ -59,8 +63,10 @@ static void hook(void) {
     if (dump) {
         mc_begin(dump, "INFR", frame);
         for (int i = 0; i < 8; i++) mc_u16(dump, cp1610.r[i]);
-        mc_bytes(dump, intv.ram8, 256);
-        for (int i = 0; i < 352; i++) mc_u16(dump, intv.ram16[i]);
+        if (!ecs) {                     // (intvecs.desc has no RAM: its driver has no save items in Lua)
+            mc_bytes(dump, intv.ram8, 256);
+            for (int i = 0; i < 352; i++) mc_u16(dump, intv.ram16[i]);
+        }
         intv_stic_dump_t s;
         intv_stic_dump(&s);
         mc_entries(dump, s.regs, 4, 0x33);
@@ -88,11 +94,13 @@ static void hook(void) {
 
 int main(int argc, char **argv) {
     const char *exec_path = NULL, *grom_path = NULL, *game = NULL, *script = NULL, *dump_path = NULL, *pix_path = NULL;
+    const char *ecs_path = NULL;
     uint32_t frames = 600;
     for (int i = 1; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "-exec")) exec_path = argv[i + 1];
         else if (!strcmp(argv[i], "-grom")) grom_path = argv[i + 1];
         else if (!strcmp(argv[i], "-game")) game = argv[i + 1];
+        else if (!strcmp(argv[i], "-ecs")) ecs_path = argv[i + 1];
         else if (!strcmp(argv[i], "-frames")) frames = (uint32_t)atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "-script")) script = argv[i + 1];
         else if (!strcmp(argv[i], "-dump")) dump_path = argv[i + 1];
@@ -132,7 +140,17 @@ int main(int argc, char **argv) {
     cart_info_t info;
     const int r = cart_load(&cart, buf, gn, room, rom, &info);
     if (r != CART_OK) { fprintf(stderr, "%s: cart_load %d\n", game, r); return 1; }
-    fprintf(stderr, "%s: crc %08x, %u words, type %d, %s\n", game, info.crc, info.words, info.type, info.known ? "from the table" : "by its size");
+    fprintf(stderr, "%s: crc %08x, %u words, type %d, %s%s\n", game, info.crc, info.words, info.type,
+            info.known ? "from the table" : "by its size", info.ecs ? ", needs the ECS" : "");
+    static uint16_t ecs_rom[0x3000];
+    if (ecs_path) {
+        size_t en;
+        const uint8_t *e = slurp(ecs_path, &en, 0);
+        if (en != sizeof ecs_rom) { fprintf(stderr, "%s: not 24K\n", ecs_path); return 1; }
+        for (size_t i = 0; i < 0x3000; i++) ecs_rom[i] = (uint16_t)(e[2 * i] << 8 | e[2 * i + 1]);
+        cart.ecs = ecs_rom;
+        ecs = true;
+    }
 
     mc_script_t s;
     if (mc_script_load(script, &s) != 0) { perror(script); return 1; }
@@ -152,6 +170,7 @@ int main(int argc, char **argv) {
                 else if (!strcmp(nm, "ldisc")) disc[1] = v;
                 else if (!strcmp(nm, "rkey")) key[0] = v;
                 else if (!strcmp(nm, "rdisc")) disc[0] = v;
+                else if (!strncmp(nm, "kb", 2) && nm[2] >= '0' && nm[2] <= '6') intv.keys[nm[2] - '0'] = (uint8_t)~v;
             }
         for (int c = 0; c < 2; c++) intv.ctrl[c] = intv_ctrl_code(key[c], disc[c]);
     }

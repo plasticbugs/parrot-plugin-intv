@@ -9,6 +9,9 @@
 #                 the software list's zips in intv/ and intvecs/
 #   MAME_SRC      MAME's source (tools/mame-src.sh): its hash/ has the lists
 #   OUT           where the dumps go (default /tmp/intvcmp)
+#   SYSTEM=intvecs LIST=intvecs   with the ECS (MAME's intvecs, intvecs.zip
+#                 with sp0256-012.bin, and intv_ecs.zip in INTV_ROMPATH),
+#                 and ECS.bin in INTV_BIOS
 #
 # Every MAME run is headless (tools/mame-compare/mame-dump.sh).
 set -e
@@ -20,11 +23,19 @@ list=${LIST:-intv}
 out=${OUT:-/tmp/intvcmp}/$name
 mkdir -p "$out"
 [ -x "$top/build-host/host" ] || "$here/build.sh"
-python3 "$here/mkscript.py" "$frames" "$seed" > "$out/script.txt"
-(cd "$MAME_SRC" && "$top/tools/mame-compare/mame-dump.sh" "$here/intv.desc" "$out" \
-    -roms "$INTV_ROMPATH/intv.zip" -roms "$INTV_ROMPATH/$list/$name.zip" -media cart "$name" \
-    -frames "$frames" -pixevery 300 -script "$out/script.txt" -cfg "$here/digital.cfg" > "$out/mame.out" 2>&1) ||
+python3 "$here/mkscript.py" "$frames" "$seed" ${SYSTEM:+$( [ "$SYSTEM" = intvecs ] && echo ecs)} > "$out/script.txt"
+# (mame-dump.sh copies the first zip as SYSTEM.zip, the rest as they are)
+desc=$here/intv.desc roms="-roms $INTV_ROMPATH/intv.zip" ecs= cfg=$here/digital.cfg
+if [ "$system" = intvecs ]; then
+    desc=$here/intvecs.desc ecs="-ecs $INTV_BIOS/ECS.bin" cfg=$here/digital-ecs.cfg
+    roms="-roms $INTV_ROMPATH/intvecs.zip -roms $INTV_ROMPATH/intv.zip -roms $INTV_ROMPATH/intv_ecs.zip"
+fi
+# shellcheck disable=SC2086
+(cd "$MAME_SRC" && "$top/tools/mame-compare/mame-dump.sh" "$desc" "$out" \
+    $roms -roms "$INTV_ROMPATH/$list/$name.zip" -media cart "$name" \
+    -frames "$frames" -pixevery 300 -script "$out/script.txt" -cfg "$cfg" > "$out/mame.out" 2>&1) ||
     { cat "$out/mame.out"; exit 1; }
-"$top/build-host/host" -exec "$INTV_BIOS/exec.bin" -grom "$INTV_BIOS/grom.bin" -game "$game" -frames "$frames" \
+# shellcheck disable=SC2086
+"$top/build-host/host" -exec "$INTV_BIOS/exec.bin" -grom "$INTV_BIOS/grom.bin" -game "$game" $ecs -frames "$frames" \
     -script "$out/script.txt" -dump "$out/model.dump" -pix "$out/model.pix" -pixevery 300
-"$top/tools/mame-compare/compare.py" "$here/intv.desc" "$out/mame.dump" "$out/model.dump" "$out/mame.pix" "$out/model.pix"
+"$top/tools/mame-compare/compare.py" "$desc" "$out/mame.dump" "$out/model.dump" "$out/mame.pix" "$out/model.pix"

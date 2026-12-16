@@ -1,9 +1,10 @@
 // license:BSD-3-Clause
-// copyright-holders:Nathan Woods, Frank Palazzolo
+// copyright-holders:Nathan Woods, Frank Palazzolo, Fabio Priuli
 //
 // intv.c -- the Intellivision board (intv.h): MAME 0.288's intv driver
 // (intv.cpp, intv_m.cpp), its STIC (stic.cpp), the AY-3-8914's registers
-// (ay8910.cpp's ay8914 part) and hand controllers (bus/intv_ctrl), in C.
+// (ay8910.cpp's ay8914 part), the hand controllers (bus/intv_ctrl) and the
+// ECS (bus/intv/ecs.cpp, its keyboard from bus/intv_ctrl/ecs_ctrl.cpp), in C.
 // The STIC's drawing, collisions and register masks are MAME's, line for
 // line where it matters; the comments say where this differs in form.
 #include "intv.h"
@@ -433,10 +434,66 @@ uint8_t intv_ctrl_code(uint16_t keypad, uint16_t disc) {
 // ---- the memory map (intv_mem) -------------------------------------------------------------
 static inline bool stic_open(void) { return intv.bus_copy_mode || !stic.handshake; }
 
+// ---- the ECS (MAME's bus/intv/ecs.cpp, intv_ctrl/ecs_ctrl.cpp) ------------------------------
+// Its AY-3-8914 at $F0-$FF: port A drives the keyboard's columns, port B
+// reads its rows.
+static __attribute__((noinline)) uint8_t ay2_read(unsigned offset) {
+    const uint8_t r = map8914[offset & 15];
+    if (r == 14) {
+        intv.ay2[14] = 0xff;                // the keyboard's port A reads nothing
+    } else if (r == 15) {
+        uint8_t v = 0xff;
+        const uint8_t cols = (uint8_t)~intv.ay2_porta;
+        for (int i = 0; i < 7; i++)
+            if (cols >> i & 1) v &= intv.keys[i];
+        intv.ay2[15] = v;
+    }
+    return intv.ay2[r] & mask8914[r];
+}
+
+static __attribute__((noinline)) void ay2_write(unsigned offset, uint8_t data) {
+    const uint8_t r = map8914[offset & 15];
+    intv.ay2[r] = data;
+    if (r == 13) intv.env2_restarts++;
+    if (r == 7) {
+        if ((data ^ intv.ay2_enable) & 0x40) intv.ay2_porta = data & 0x40 ? intv.ay2[14] : 0xff;
+        intv.ay2_enable = data;
+    } else if (r == 14 && (intv.ay2[7] & 0x40)) {
+        intv.ay2_porta = data;
+    }
+}
+
+// the paged ROM: $2000 (page 1 the ECS's, page 0 none), $7000 (0 the
+// ECS's, 1 none), $E000 (1 the ECS's, 0 the cart's), $F000 (the cart's
+// first or, WSMLB's, second)
+static __attribute__((noinline)) void ecs_map(int k) {
+    const uint16_t *rom = NULL;                 // the ECS's 4K words there, or
+    const uint16_t *const *pages = NULL;        // the cart's pages, or (both NULL) none
+    switch (k) {
+    case 2: rom = intv.ecs_bank[2] ? cart->ecs : NULL; break;
+    case 7: rom = intv.ecs_bank[7] ? NULL : cart->ecs + 0x1000; break;
+    case 14: rom = intv.ecs_bank[14] ? cart->ecs + 0x2000 : NULL, pages = rom ? NULL : cart->page + 0xE0; break;
+    default: pages = intv.ecs_bank[15] ? cart->page_f0_1 : cart->page + 0xF0; break;
+    }
+    for (int p = 0; p < 16; p++)
+        rd[(k << 4) + p] = rom ? rom + (p << 8) : pages && pages[p] ? pages[p] : ffff_page;
+}
+
+static __attribute__((noinline)) void ecs_bank_write(uint16_t a, uint16_t d) {
+    const int k = a >> 12;
+    if ((k != 2 && k != 7 && k != 14 && k != 15) || (d & 0xfffe) != ((k << 12) | 0x0a50)) return;
+    intv.ecs_bank[k] = d & 1;
+    ecs_map(k);
+}
+
 static uint16_t read_io(uint16_t a) {
     switch (a >> 8) {
     case 0x00:
         if (a < 0x40) return stic_open() ? stic_read(a) : a;
+        if (cart->ecs) {
+            if (a == 0x80) return 0x8000;   // the Intellivoice: ready for more (LRQ)
+            if (a >= 0xF0) return 0xff00 | ay2_read(a & 15);
+        }
         return 0;
     case 0x01:
         if (a < 0x1F0) return intv.ram8[a - 0x100];
@@ -454,6 +511,7 @@ static void write_io(uint16_t a, uint16_t d) {
     switch (a >> 8) {
     case 0x00:
         if (a < 0x40 && stic_open()) stic_write(a, d);
+        else if (a >= 0xF0 && cart->ecs) ay2_write(a & 15, (uint8_t)d);
         return;
     case 0x01:
         if (a < 0x1F0)
@@ -468,6 +526,10 @@ static void write_io(uint16_t a, uint16_t d) {
         if (stic_open()) stic.gram[a & 0x1ff] = (uint8_t)d;
         return;
     default:
+        if (cart->ecs) {
+            if (a >= 0x4000 && a <= 0x47FF) intv.ecs_ram[a & 0x7ff] = d & 0xff;
+            else if ((a & 0x0fff) == 0x0fff) ecs_bank_write(a, d);
+        }
         if (cart->type == INTV_RAM && a >= 0xD000 && a <= 0xD7FF) intv.cart_ram[a & 0x7ff] = d & 0xff;
         else if (cart->type == INTV_GFACT && a >= 0x8800 && a <= 0x8FFF) intv.cart_ram[a & 0x7ff] = d & 0xff;
         return;
@@ -580,6 +642,12 @@ void intv_power(const uint8_t *exec, const uint8_t *grom_bytes, const intv_cart_
         for (int p = 0xD0; p < 0xD8; p++) rd[p] = intv.cart_ram + ((p - 0xD0) << 8);
     if (c->type == INTV_GFACT)
         for (int p = 0x88; p < 0x90; p++) rd[p] = intv.cart_ram + ((p - 0x88) << 8);
+    if (c->ecs) {
+        for (int p = 0x40; p < 0x48; p++) rd[p] = intv.ecs_ram + ((p - 0x40) << 8);
+        ecs_map(2), ecs_map(7), ecs_map(14), ecs_map(15);
+        memset(intv.keys, 0xff, sizeof intv.keys);
+        intv.ay2_porta = 0xff;                          // the reset's register 7 write: port A an input
+    }
 
     // the machine: the scheduler, the CPU, the screen and the driver's timers
     sched_init();

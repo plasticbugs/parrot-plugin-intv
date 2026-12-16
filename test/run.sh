@@ -293,18 +293,59 @@ b2b_fails() {
 # pattern that starts with ! must not show ('!psg.* F0').
 # card() puts files of yours on a card image too, FILE=/PATH:
 #   card "MS-DOS FAT32:MBRSPUD:fat32" "$out/game.rom=/GAMES/GAME.ROM"
+# The plugin's Mac build takes lib/nescv and lib/ay2sn, as CMakeLists.txt
+# does. With no BIOS or game in the repository, these runs check what it
+# says without them. INTV_BIOS (a folder with exec.bin, grom.bin and
+# ECS.bin) and INTV_GAME (a game file) add a run of a game, and
+# INTV_ECS_GAME a run of an ECS game.
+intv_build="--src ../lib/nescv/nescv.c --src ../lib/ay2sn/ay2sn.c --define NESCV_FAST_KEYS"
 if wanted intv; then
-    PC_END=3000 PC_SCRIPT="500:joy=up+fire 900:joy= 1200:key=5 1500:key= 2000:joy=fire2 2300:joy= 2400:joy2=left+fire 2600:joy2= 2700:key2=3 2900:key2=" \
-        run intv "$kit/src" 'back to the menu'
+    # shellcheck disable=SC2086
+    PC_END=2000 run intv "$kit/src" $intv_build 'note "Intellivision: no game"' 'back to the menu'
+fi
+if wanted intv-nobios; then
+    python3 -I -c 'import sys; open(sys.argv[1], "wb").write(bytes(range(256)) * 32)' "$out/test.int"
+    card "MS-DOS FAT32:MBRSPUD:fat32" "$out/test.int=/Intellivision/test.int"
+    # shellcheck disable=SC2086
+    PC_CARD=$out/card-fat32.cdr PC_OPEN="/Intellivision/test.int" PC_END=2500 \
+        run intv-nobios "$kit/src" $intv_build 'note "Intellivision: no exec.bin"' 'back to the menu'
+fi
+if wanted intv-badneed; then
+    # the menu's need is the wrong file: handed back
+    python3 -I -c 'import sys; open(sys.argv[1], "wb").write(bytes(range(256)) * 32)' "$out/test.int"
+    card "MS-DOS FAT32:MBRSPUD:fat32" "$out/test.int=/Intellivision/test.int" "$out/test.int=/BIOS/exec.bin"
+    # shellcheck disable=SC2086
+    PC_CARD=$out/card-fat32.cdr PC_OPEN="/Intellivision/test.int" PC_NEED0=/BIOS/exec.bin PC_END=2500 \
+        run intv-badneed "$kit/src" $intv_build 'cvsd_need_bad\(0\)' 'note "Intellivision: no exec.bin"' 'back to the menu'
 fi
 if wanted intv-usb; then
-    PC_END=4000 PC_SCRIPT="2000:pad=south+l 2100:lstick=1500,-900 2200:rstick=-2048,2047 2400:pad=east+up 3800:snap=usb" \
-        run intv-usb "$kit/src" 'usb: the port is a host' 'back to the menu'
+    # shellcheck disable=SC2086
+    PC_END=4000 PC_SCRIPT="2000:pad=south+l 2100:lstick=1500,-900 2200:rstick=-2048,2047 2400:pad=east+up 2600:type=A 3800:snap=usb" \
+        run intv-usb "$kit/src" $intv_build 'usb: the port is a host' 'back to the menu'
 fi
-if wanted intv-open; then
-    card "MS-DOS FAT32:MBRSPUD:fat32"
-    PC_CARD=$out/card-fat32.cdr PC_OPEN="/A first file.txt" PC_END=2500 \
-        run intv-open "$kit/src" 'back to the menu'
+if wanted intv-game; then
+    if [ -z "$INTV_BIOS" ] || [ -z "$INTV_GAME" ]; then
+        echo "intv-game (left out: no INTV_BIOS or INTV_GAME)"
+    else
+        card "MS-DOS FAT32:MBRSPUD:fat32" "$INTV_BIOS/exec.bin=/BIOS/exec.bin" "$INTV_BIOS/grom.bin=/BIOS/grom.bin" \
+            "$INTV_GAME=/Intellivision/game.${INTV_GAME##*.}"
+        # shellcheck disable=SC2086
+        PC_CARD=$out/card-fat32.cdr PC_OPEN="/Intellivision/game.${INTV_GAME##*.}" PC_END=20000 \
+            PC_SCRIPT="6000:key=# 6200:key= 8000:joy=fire 8200:joy= 9000:joy=left 10000:joy=up+fire2 11000:joy= 12000:key=1 12200:key= 14000:joy2=right+fire 15000:joy2=" \
+            run intv-game "$kit/src" $intv_build 'note "INTV 60/s 0L' 'back to the menu'
+    fi
+fi
+if wanted intv-ecs; then
+    if [ -z "$INTV_BIOS" ] || [ -z "$INTV_ECS_GAME" ]; then
+        echo "intv-ecs (left out: no INTV_BIOS or INTV_ECS_GAME)"
+    else
+        card "MS-DOS FAT32:MBRSPUD:fat32" "$INTV_BIOS/exec.bin=/BIOS/exec.bin" "$INTV_BIOS/grom.bin=/BIOS/grom.bin" \
+            "$INTV_BIOS/ECS.bin=/BIOS/ECS.bin" "$INTV_ECS_GAME=/Intellivision/game.${INTV_ECS_GAME##*.}"
+        # shellcheck disable=SC2086
+        PC_CARD=$out/card-fat32.cdr PC_OPEN="/Intellivision/game.${INTV_ECS_GAME##*.}" PC_END=20000 \
+            PC_SCRIPT="6000:key=# 6200:key= 8000:joy=fire 8200:joy= 10000:typems=80 10000:type=ABC\r 12000:key=1 12200:key=" \
+            run intv-ecs "$kit/src" $intv_build 'note "INTV 60/s 0L' 'back to the menu'
+    fi
 fi
 # ---- the examples ----
 # (left out with examples/: tools/new-plugin.py --examples keeps them)

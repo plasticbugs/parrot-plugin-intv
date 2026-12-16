@@ -8,6 +8,9 @@ projects and keep their original licenses:
 
 | Where | What | License |
 |---|---|---|
+| `src/cp1610.h`, `src/cp1610.inc` | the CP1610, from [MAME](https://github.com/mamedev/mame) 0.288's `src/devices/cpu/cp1610/cp1610.cpp` (Frank Palazzolo), in C | BSD 3-Clause (`LICENSE`) |
+| `src/intv.c`, `src/intv.h` | the Intellivision, from MAME 0.288's `src/mame/mattel/intv.cpp`, `intv_m.cpp` and `stic.cpp` (Nathan Woods, Frank Palazzolo), `src/devices/bus/intv/ecs.cpp`, `src/devices/bus/intv_ctrl/handctrl.cpp` and `ecs_ctrl.cpp` (Fabio Priuli) and the AY-3-8914's registers from `src/devices/sound/ay8910.cpp` (Couriersud), in C | BSD 3-Clause (`LICENSE`) |
+| `src/cart.c` | the games' memory maps, from MAME 0.288's software lists `hash/intv.xml` and `hash/intvecs.xml` | CC0 1.0 |
 | `sdk/firmware/revc/sdk/tinyusb/` | [TinyUSB](https://github.com/hathach/tinyusb) (Ha Thach and contributors), with the cart's fixes, listed in its `VENDORED.md` | MIT (`sdk/firmware/revc/sdk/tinyusb/LICENSE`) |
 | `sdk/firmware/revc/sdk/xinput.c`, `xinput.h` and the Xbox pads' driver in `cvpad.c` | ported from [OGX-Mini](https://github.com/wiredopposite/OGX-Mini)'s wired host drivers (Copyright (c) 2024 wiredOpposite, (c) 2024 OpenStickCommunity, (c) 2021 Jason Skuby, (c) 2020 Ryan Wendland), in C | MIT (in `xinput.c`) |
 | `sdk/firmware/revc/sdk/sw2pro.c`, `sw2pro.h` | the Switch 2 Pro Controller's start, flash addresses, calibration and report layout, from [SDL](https://github.com/libsdl-org/SDL)'s `src/joystick/hidapi/SDL_hidapi_switch2.c` (Copyright (C) 1997-2026 Sam Lantinga; its Switch 2 code contributed by Valve Corporation), written again in C for the cart | zlib (in `sw2pro.c`) |

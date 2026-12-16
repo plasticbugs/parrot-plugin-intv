@@ -6,6 +6,7 @@
 // AY-3-8914's registers (intv.ay) as SN76489 bytes through lib/ay2sn.
 // The plugin's loop and the timing bench (test/bench.c) both use these.
 #pragma once
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "ay2sn/ay2sn.h"
@@ -14,7 +15,8 @@
 // the console's colour (1-15) for each of the Intellivision's 16
 extern const uint8_t intvcv_color[16];
 
-void intvcv_init(void);
+// with_ecs: the ECS's AY-3-8914 sounds too
+void intvcv_init(bool with_ecs);
 // the picture the last frame drew into the encoder (only while
 // nescv_wants_picture(e))
 void intvcv_picture(nescv_t *e, uint64_t index);

@@ -120,19 +120,28 @@ tree() {
 # add what your plugin's log must show, as grep -E patterns:
 # its note ('note "Saved"'), PSG bytes ('psg 9F'), MIDI ('midi 90 3C'). A
 # pattern that starts with ! must not show ('!psg.* F0').
+# (the plugin's build takes lib/nescv and lib/ay2sn, as CMakeLists.txt does;
+# with no BIOS or game in the repository, these check what it says without
+# them, as test/run.sh's do)
+intv_build="--src ../lib/nescv/nescv.c --src ../lib/ay2sn/ay2sn.c --define NESCV_FAST_KEYS"
 if wanted intv; then
-    run intv "$kit/src" --ms 3000 --script "500:joy=up+fire 900:joy= 1200:key=5 1500:key= 2000:joy=fire2 2300:joy= 2400:joy2=left+fire 2600:joy2= 2700:key2=3 2900:key2="
-    expect 'back to the menu'
+    # shellcheck disable=SC2086
+    run intv "$kit/src" $intv_build --ms 2000
+    expect 'note "Intellivision: no game"' 'back to the menu'
+fi
+if wanted intv-nobios; then
+    tree "$out/card"
+    mkdir -p "$out/card/Intellivision"
+    "$py" -I -c 'import sys; open(sys.argv[1], "wb").write(bytes(range(256)) * 32)' "$out/card/Intellivision/test.int"
+    # shellcheck disable=SC2086
+    run intv-nobios-folder "$kit/src" $intv_build --card "$out/card" --open "/Intellivision/test.int" --ms 2500
+    expect 'note "Intellivision: no exec.bin"' 'back to the menu'
+    same_as intv-nobios picture
 fi
 if wanted intv-usb; then
-    run intv-usb "$kit/src" --ms 4000 --script "2000:pad=south+l 2100:lstick=1500,-900 2200:rstick=-2048,2047 2400:pad=east+up 3800:snap=usb"
+    # shellcheck disable=SC2086
+    run intv-usb "$kit/src" $intv_build --ms 4000 --script "2000:pad=south+l 2100:lstick=1500,-900 2200:rstick=-2048,2047 2400:pad=east+up 2600:type=A 3800:snap=usb"
     expect 'usb: the port is a host' 'back to the menu'
-fi
-if wanted intv-open; then
-    tree "$out/card"
-    run intv-open-folder "$kit/src" --card "$out/card" --open "/A first file.txt" --ms 2500
-    expect 'back to the menu'
-    same_as intv-open picture
 fi
 # ---- the examples ----
 # (left out with examples/: tools/new-plugin.py --examples keeps them)
