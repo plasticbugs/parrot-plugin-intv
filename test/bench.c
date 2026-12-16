@@ -47,13 +47,17 @@ static void inputs_to(unsigned frame) {
         const unsigned f = (unsigned)strtoul(ev, &e, 10);
         if (e == ev || f > frame) break;
         while (*e == ' ') e++;
-        const char side = e[0], what = e[1];
+        const char side = e[0], what = e[1], row = e[2];
         while (*e && *e != ' ') e++;
         const uint16_t v = (uint16_t)strtoul(e, &e, 16);
         const int c = side == 'l' ? 1 : 0;      // intv.ctrl[1] is the left controller
-        if (side == 'k') intv.keys[what - '0'] = (uint8_t)~v;     // kb0 .. kb6: the ECS keyboard
-        else if (what == 'k') keypad[c] = v;
-        else disc[c] = v;
+        if (side == 'k') {                      // kb0 .. kb6: the ECS keyboard's rows
+            if (row >= '0' && row <= '6') intv.keys[row - '0'] = (uint8_t)~v;
+        } else if (what == 'k') {
+            keypad[c] = v;
+        } else {
+            disc[c] = v;
+        }
         ev = strchr(e, '\n') ? strchr(e, '\n') + 1 : e + strlen(e);
     }
     for (int c = 0; c < 2; c++) intv.ctrl[c] = intv_ctrl_code(keypad[c], disc[c]);
