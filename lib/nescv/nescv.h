@@ -159,6 +159,11 @@ typedef struct {
     uint16_t refresh_at;
     uint8_t refresh_pass;
     uint8_t refresh_seen[3][256];
+#ifdef NESCV_PCM
+    uint8_t pcm_off;           // bytes of uploads[up_head] the lists with samples have sent
+    uint32_t pcm_now;          // the list that sent them (now)
+    uint16_t pcm_resend;       // where sending the screen again has got to
+#endif
 } nescv_t;
 
 void nescv_init(nescv_t *e);
@@ -219,6 +224,29 @@ bool nescv_vram(nescv_t *e, uint16_t addr, const uint8_t *d, int n);
 bool nescv_reg(nescv_t *e, uint8_t r, uint8_t v);
 // tests: index entries whose slot doesn't hold their cell
 int nescv_check_index(const nescv_t *e);
+
+#ifdef NESCV_PCM
+// ---- lists with samples, back to back (-DNESCV_PCM) -----------------------------
+// For a machine that plays samples (a speech chip, a DAC): lists that run
+// back to back (porting.md, "Lists back to back"), each with lib/arcade's
+// ARC_PCM_N samples and the picture going in between them. Build
+// lib/arcade's arclist.c (and arcdac.c for the samples) with it.
+//
+//   while the samples play:   n = nescv_pcm_list(&enc, arc_dac_samples(&dac, s, ARC_PCM_N), list)
+//   then two lists of:        n = arc_list_after(list, psg, npsg)
+//   then as before:           n = nescv_tv_frame(&enc, psg, npsg, list)
+//
+// A list with samples starts wherever the last one ended, not in the
+// vertical blank, so: the registers (the flip to a finished picture, the
+// border, the caller's nescv_reg()s) go in its blank part, which is safe
+// anywhere (the first samples wait for them), and the flip can tear one
+// TV frame; the cells, the names and the caller's nescv_vram()s go between
+// the samples at 31 cycles a byte, a run in each gap, about 600 bytes a
+// list; and what's left of each gap sends the screen as it is again. A
+// picture takes about three times the lists it takes nescv_tv_frame.
+#include "arcade/arclist.h"
+size_t nescv_pcm_list(nescv_t *e, const arc_pcm_t *p, uint8_t *out);
+#endif
 
 // ---- the sound: the NES's APU as SN76489 bytes -------------------------------
 // Each TV frame, the APU's state after the NES frame: pulse 1 and 2 go to

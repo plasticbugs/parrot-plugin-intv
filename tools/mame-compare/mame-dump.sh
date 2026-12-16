@@ -3,9 +3,11 @@
 # the description names, run headless with dump.lua, writing OUTDIR/mame.dump
 # (and mame.pix, mame.rot, mame.taps, mame.log). README.md has the formats.
 #
-#   -roms ZIP      the set's zip, copied into a fresh rompath as SYSTEM.zip.
-#                  Again for a parent or a device's zip, copied under its own
-#                  name. (MC_ROMS stands in for the first.)
+#   -roms ZIP      a zip for the rompath, copied into a fresh one under its
+#                  own name. Again for a parent's, a BIOS's or a device's.
+#                  The first is also copied as SYSTEM.zip when none of them
+#                  has that name, so the set's zip can have any name. (MC_ROMS
+#                  stands in for the first.)
 #   -frames N      frames to write (default: the description's, else 600)
 #   -script FILE   the input script ("frame name hex" lines)
 #   -pixevery N    every Nth frame's picture (default: the description's)
@@ -14,6 +16,14 @@
 #                  trace (mame-trace.sh); dump.lua skips the frame_done it
 #                  calls at time 0
 #   -seconds N     the time limit (default: frames / fps + 30)
+#   -hash DIR      MAME's hash/ folder, for a software list's name as a
+#                  medium (-media cart pitfall): MAME's -hashpath. Without
+#                  it, MAME looks in ./hash (-noreadconfig keeps mame.ini's
+#                  path out). Homebrew's: $(brew --prefix)/share/mame/hash;
+#                  or MAME_SRC/hash after tools/mame-src.sh get hash/LIST.xml
+#   -lua FILE      a Lua script of yours, run once in MAME after dump.lua
+#                  has set up (a bank switch MAME lacks, a button held at
+#                  power on): README.md, "Scripts of your own". Again for more
 #   -cfg FILE      MAME's cfg file for the system (its DIP switches, as
 #                  MAME keeps a change made in its menu), into the run's cfg
 #                  folder: <port tag=":DSWA" type="DIPSWITCH" mask="192"
@@ -37,7 +47,7 @@
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 die() { echo "mame-dump.sh: $*" >&2; exit 2; }
-[ $# -ge 2 ] || die "usage: mame-dump.sh DESC OUTDIR [-roms ZIP]... [-frames N] [-script FILE] [-pixevery N] [-wav FILE] [-debug] [-seconds N] [-media OPT VALUE]... [-cfg FILE]"
+[ $# -ge 2 ] || die "usage: mame-dump.sh DESC OUTDIR [-roms ZIP]... [-frames N] [-script FILE] [-pixevery N] [-wav FILE] [-debug] [-seconds N] [-media OPT VALUE]... [-cfg FILE] [-hash DIR] [-lua FILE]..."
 desc=$1; out=$2; shift 2
 [ -f "$desc" ] || die "no description $desc"
 abs() { (cd "$(dirname "$1")" && echo "$(pwd)/$(basename "$1")"); }
@@ -61,7 +71,7 @@ media_opt() {
     [ ! -f "$v" ] || v=$(abs "$v")
     media="${media:+$media$nl}-$o$nl$v"
 }
-roms=; frames=; script=; pixevery=; wav=; debug=; secs=; cfg=; media=
+roms=; frames=; script=; pixevery=; wav=; debug=; secs=; cfg=; media=; hash=; lua=
 while [ $# -gt 0 ]; do
     case $1 in
     -roms) [ $# -ge 2 ] || die "-roms needs a zip"; roms="$roms
@@ -73,6 +83,10 @@ $2"; shift 2 ;;
     -debug) debug=1; shift ;;
     -seconds) secs=$2; shift 2 ;;
     -cfg) cfg=$2; shift 2 ;;
+    -hash) [ $# -ge 2 ] && [ -d "$2" ] || die "-hash needs MAME's hash folder"; hash=$(cd "$2" && pwd); shift 2 ;;
+    -lua) [ $# -ge 2 ] && [ -f "$2" ] || die "-lua needs a Lua file"
+        case $2 in *"$nl"*) die "-lua: a new line in its path" ;; esac
+        lua="${lua:+$lua$nl}$(abs "$2")"; shift 2 ;;
     -media) [ $# -ge 3 ] || die "-media OPT VALUE"; media_opt "$2" "$3"; shift 3 ;;
     *) die "what is $1?" ;;
     esac
@@ -101,12 +115,13 @@ rm -f "$out/mame.dump" "$out/mame.pix" "$out/mame.rot" "$out/mame.taps" "$out/ma
 
 rp=$(mktemp -d "${TMPDIR:-/tmp}/mame-compare.XXXXXX")
 trap 'rm -rf "$rp"' EXIT
-first=1
 printf '%s\n' "$roms" | while IFS= read -r z; do
     [ -n "$z" ] || continue
     [ -f "$z" ] || { echo "mame-dump.sh: no zip $z" >&2; exit 2; }
-    if [ $first = 1 ]; then cp "$z" "$rp/$system.zip"; first=0; else cp "$z" "$rp/"; fi
+    cp "$z" "$rp/"
 done
+# (none named SYSTEM.zip: the first is the set's)
+[ -f "$rp/$system.zip" ] || cp "$(printf '%s\n' "$roms" | sed -n '/./{p;q;}')" "$rp/$system.zip"
 mkdir "$rp/cfg" "$rp/nvram" "$rp/snap"
 [ -z "$cfg" ] || cp "$cfg" "$rp/cfg/$system.cfg"
 
@@ -118,8 +133,8 @@ $media
 EOF
 fi
 status=0
-MC_DESC="$desc" MC_OUT="$out" MC_FRAMES="$frames" MC_SCRIPT="$script" MC_PIXEVERY="$pixevery" \
-SDL_VIDEODRIVER=dummy mame "$system" "$@" -noreadconfig -rompath "$rp" ${debug:+-debug -debugger none} \
+MC_DESC="$desc" MC_OUT="$out" MC_FRAMES="$frames" MC_SCRIPT="$script" MC_PIXEVERY="$pixevery" MC_LUA="$lua" \
+SDL_VIDEODRIVER=dummy mame "$system" "$@" -noreadconfig -rompath "$rp" ${hash:+-hashpath "$hash"} ${debug:+-debug -debugger none} \
     -video none -videodriver dummy -window -nomaximize -sound none \
     -nothrottle -frameskip 0 -skip_gameinfo -seconds_to_run "$secs" \
     -cfg_directory "$rp/cfg" -nvram_directory "$rp/nvram" -snapshot_directory "$rp/snap" \

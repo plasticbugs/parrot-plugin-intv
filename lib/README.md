@@ -18,19 +18,22 @@ to the plugin's sources, or include it where its README says.
 | `namco/` | Namco's custom I/O chips on the three-Z80 boards (Galaga, Dig Dug): the 06XX bus and NMI timer, the 51XX inputs and coins, the 53XX DIP switches, the 54XX sound controller | BSD 3-Clause (MAME) |
 | `er2055/` | the GI ER-2055 EAROM, 64 bytes of high scores and settings (Dig Dug, Atari boards) | BSD 3-Clause (MAME) |
 | `sp0250/` | the GI SP0250 speech chip | BSD 3-Clause (MAME) |
+| `sp0256/` | the GI SP0256 speech chip (the AL2's allophones, the Intellivoice's 012 and SPB640 FIFO) | BSD 3-Clause (MAME) |
 | `ay8910/` | the AY-3-8910 and YM2149, any number, as MAME 0.288 makes them, the cart's samples from them, and outputs through a board's resistors | BSD 3-Clause (MAME) |
 | `wsg/` | Namco's wavetable sound chips: the 3-voice WSG (Pac-Man, Galaga), the 15XX (Mappy) and the CUS30 (Rolling Thunder) | BSD 3-Clause (MAME) |
 | `resnet/` | a board's colours from its resistors: MAME's `compute_resistor_weights` and `combine_weights`, so a driver's palette code ports as it is | BSD 3-Clause (MAME) |
 | `m6809/` | the 6809 | BSD 3-Clause (MAME) |
+| `cp1610/` | the GI CP1610, the Intellivision's CPU | BSD 3-Clause (MAME) |
 | `m6800/` | the 6800, 6802 and 6808 | BSD 3-Clause (MAME) |
 | `m6502/` | the NMOS 6502, with MAME's cycles and interrupt timing, and a proof board: Asteroids Deluxe | BSD 3-Clause (MAME) |
 | `pokey/` | Atari's POKEY: sound, timers, pots, keyboard and RANDOM, with a fast way through quiet clocks | BSD 3-Clause (MAME) |
 | `avgdvg/` | Atari's vector generators (the DVG and the AVGs), and their lines on the console's bitmap | BSD 3-Clause (MAME) |
 | `discrete/` | some of MAME's discrete sound nodes: RC and active filters, LFSR noise, square waves, sample-and-hold | BSD 3-Clause (MAME) |
-| `nescv/` | a frame plugin's picture encoder: an emulator's picture as the frame kernel's lists, a band at a time | LGPL 2.1 (the NES plugin) |
+| `nescv/` | a frame plugin's picture encoder: an emulator's picture as the frame kernel's lists, a band at a time, with samples too (`NESCV_PCM`) | LGPL 2.1 (the NES plugin) |
 | `arcade/` | an arcade plugin's lists with samples, DAC, picture, loop, coin, and ROMs from the card, and the picture put right after a byte the console misread | MIT |
-| `tms9918/` | for a machine with the console's video chip (ColecoVision, MSX1, SG-1000): that machine's TMS9918A with its status byte, and its video RAM and registers copied to the console's a list at a time, healed after a misread | MIT |
-| `ay2sn/` | a machine's AY-3-8910, SCC or SN76489 played on the console's SN76489, worked out once a frame | MIT |
+| `tms9918/` | for a machine with the console's video chip (ColecoVision, MSX1, SG-1000): that machine's TMS9918A with its status byte, and its video RAM and registers copied to the console's a list at a time, healed after a misread, with samples too (lists back to back) | MIT |
+| `ay2sn/` | a machine's AY-3-8910, AY-3-8914, SCC or SN76489 played on the console's SN76489, worked out once a frame | MIT |
+| `volpcm/` | samples a program makes by writing an SN76489's or an AY's volumes thousands of times a second, for lists back to back | MIT |
 | `dips/` | an arcade board's DIP switches on a settings page (keypad 3), by MAME's names, kept on the card as `<set>.dip` (`USES dips`); `tools/mkdips.py` makes the table from MAME; `dips_frame()` runs the page in the plugin's loop | MIT |
 
 The MAME cores came from the cart's arcade plugins (Time Pilot, Star
@@ -61,6 +64,18 @@ with the 53XX and the EAROM added for Dig Dug. `namco/proof/` runs
 Galaga's and Dig Dug's boards on them against MAME 0.288: every byte of
 every frame, and the MCUs' traces instruction by instruction. Their
 READMEs say how.
+
+`cp1610/` came from the Intellivision plugin. The plugin built on it
+makes the same `INTV.CVP`, and it matches MAME frame by frame. Its
+README says how.
+
+`sp0256/` came from the ADAM plugin's speech card, with the
+Intellivoice's FIFO port added from the same MAME file. It makes the
+same samples as the plugin's copy with both real ROMs. Its README says
+how.
+
+`volpcm/` came from the ADAM plugin, which plays the 4 MB
+Hitchhiker's Guide's films with it.
 
 `z80lite/` came from the Neo Geo Pocket Color plugin's sound CPU. It is
 a third the size of `z80/`, but it runs whole instructions, so it can't
@@ -122,8 +137,6 @@ docs say how to do it today, the item says where.
 - A stack bigger than 4 KB (`references/sdk-api.md`, "PSRAM and the
   heap").
 - Characters past 126 in the 6x8 font, such as the Apple's MouseText.
-- A builder for lists of samples on `tms9918/`'s mirror, so a plugin
-  needn't reach into the mirror's fields.
 - A speech or sample DAC with a gain setting in `lib/`. The SCUMM plugin
   has one.
 - A menu over a frame plugin's picture, beyond `dips/`'s settings page.

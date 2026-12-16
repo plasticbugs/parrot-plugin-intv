@@ -371,6 +371,13 @@ too for up to `ARC_PCM_BYTES_MAX` (520) sound bytes; a list has about
 counted from cycle 357, came to 60,036, and MAME waited after most of its
 lists (`references/porting.md`, "Lists back to back").
 
+`arclist.h` has the pieces for a picture of another kind too:
+`arc_pcm_list()` takes a fill function that sends the picture between
+the samples, `arc_pcm_list_regs()` puts VDP registers in the blank part
+first, and `arc_list_after()` makes the two short lists that go after
+the samples, before a plain list. `tms9918/mirrorpcm.h` and `nescv`'s
+`NESCV_PCM` are built on them.
+
 A picture that changes more than a list can carry goes over several
 lists, and `arcrun.h` makes the next picture only once the console has
 the last one, or every `skip` lists (4 above). The game runs at its own

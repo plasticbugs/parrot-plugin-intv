@@ -11,6 +11,7 @@ picture, so it comes out as the machine would show it, sprites and all.
 |---|---|
 | `tms.h`, `tms.c` | the emulated chip: the two ports, the address and read-ahead, the registers, and the status byte (F, 5S, C and the fifth sprite's number) worked out a line at a time, as MAME's is |
 | `mirror.h`, `mirror.c` | the lists: what changed in video RAM and the registers, most visible first, within each list's budget, and what the console should already hold, sent again |
+| `mirrorpcm.h`, `mirrorpcm.c` | lists with samples, back to back, and the picture between the samples |
 | `test.c` | the smoke test (`lib/test.sh`) |
 | `bench.c` | the cost on the cart, for `tools/armcount` |
 
@@ -252,6 +253,58 @@ turn. Leave it for the player to turn off: a game that hides sprites
 with the limit on purpose (blank sprites on a line to cover a border)
 shows them flickering.
 
+### Samples with the picture
+
+A machine that plays samples (a speech card, a DAC, its volumes written
+thousands of times a second: `lib/volpcm`) needs lists back to back
+(`references/porting.md`, "Lists back to back"). `mirror_pcm_list()`
+makes them, with `lib/arcade`'s 100 samples a list and the machine's
+video RAM and registers between them:
+
+```cmake
+target_sources(mygame PRIVATE ${PARROTCART_DIR}/lib/tms9918/mirrorpcm.c
+    ${PARROTCART_DIR}/lib/arcade/arclist.c ${PARROTCART_DIR}/lib/arcade/arcdac.c)
+parrotcart_frames(mygame BACK_TO_BACK)
+```
+
+```c
+#include "arcade/arcdac.h"
+#include "tms9918/mirrorpcm.h"
+
+static arc_dac_t dac;               // arc_dac_init(&dac) at the start
+static int after;                   // lists after the samples to go
+
+if (samples_playing) {              // a list's ARC_PCM_N samples, at ARC_PCM_RATE_Q8
+    n = mirror_pcm_list(&mirror, &vdp, arc_dac_samples(&dac, s, ARC_PCM_N), list);
+    after = 2;
+} else if (after) {                 // two short lists, so the next starts in the blank
+    n = arc_list_after(list, psg, arc_dac_silence(&dac, psg));
+    after--;
+} else {
+    n = mirror_frame(&mirror, &vdp, psg, npsg, list);
+}
+```
+
+A list with samples starts wherever the last one ended, so it differs
+from `mirror_frame()`'s:
+
+- The registers that changed go in its blank part, which is safe
+  anywhere: `MIRROR_PCM_REGS` (4) at most a list, R1 first, the rest
+  with the next. The first sample waits for them. A register write shows
+  from the beam's line, so a change can tear one TV frame. The screen is
+  held off while a picture arrives, and a moved table is waited for, as
+  with `mirror_frame()`.
+- Video RAM goes between the samples, a run in each gap, in
+  `mirror_frame()`'s order (the sprite table and the names first): about
+  400 bytes a list where the machine's changing. Whatever's left of a gap
+  sends what the console has already (the heal), so the samples keep to
+  their times.
+- The sprites don't take turns: the machine's own table goes.
+
+The mirror's copy stays the console's, so `mirror_frame()` goes on from
+it when the samples stop. The ADAM plugin's speech card worked this way
+(its `lists.c`) with the registers left for after the samples.
+
 ## Where it came from
 
 The cart's MSX plugin (`parrot-plugin-msx` at 1909886, version 0.1.5,
@@ -335,6 +388,16 @@ Here, `test.c` (`lib/test.sh` runs it):
   and register values): a wrong byte lasted 53 frames at most. With the
   traffic stopped, video RAM was right 26 lists after the backlog went
   and the registers after 1 (the test allows 32 and 8).
+- Samples (`mirrorpcm.h`): 4,000 lists of the same traffic, turns of
+  plain lists and lists with samples (2,056 of them), with the two lists
+  after each turn of samples. Each list with samples keeps the kernel's
+  rules, has registers only in its blank part, 100 sound commands with
+  the third to the last no later than its time and 77 cycles early at
+  most, and comes to 59,903 cycles or more by MAME's costs (over a
+  frame). The mirror's copy is the console's after every list, and the
+  console the machine's when the traffic stops. A list carried 416 bytes
+  of changes and 184 sent again on average. 20,000 lists on two more
+  seeds gave the same.
 
 - Sprites taking turns: 5, 6, 8 and 12 on a line, 8x8 and 16x16
   magnified, each list drawing 4 on the line on a model of the console's
@@ -385,6 +448,13 @@ cost of watching for a sprite kept out. With `-DBENCH_TURNS=2` the
 sprite table is 32 sprites drifting through 56 lines in the same order,
 which take turns in 1,493 lists of 1,800: 0.63 ms on average, 2.65 ms at
 worst (0.58 ms on average before sprites waited to be kept out).
+
+With `-DBENCH_PCM` (and `lib/tms9918/mirrorpcm.c`, `lib/arcade/arclist.c`
+and `arcdac.c` among the files) every list is one with samples, a tone
+through `lib/arcade`'s DAC: 0.94 ms on average, 2.54 ms for 99% of lists
+and 3.60 ms at worst. 0.40 ms of that is the DAC and the samples' list,
+which any list with samples costs; the rest is the mirror's, about 0.08
+ms more than `mirror_frame()` and `lib/ay2sn` on average.
 
 The bench has no beam: `tms_vblank()` works out each frame's lines. The
 status a line at a time cost 0.01 ms a list on average over the status

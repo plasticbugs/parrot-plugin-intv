@@ -92,6 +92,39 @@ A board with its SN76489 kept another way fills the voices itself: each
 tone's divider (1 to 1024) and attenuation, and the noise's register, its
 attenuation and tone 3's divider.
 
+### An Intellivision's AY-3-8914
+
+The AY-3-8914 is an AY-3-8910 with its registers in another order and
+two envelope bits in each volume register: 0 the volume in bits 0-3, 3
+the envelope, 2 and 1 the envelope's level halved and quartered (MAME's
+`env_volume >> (3 - field)`). Keep its registers in the 8910's order,
+with `ay2sn_8914_reg()` (MAME's `mapping8914to8910`), and each frame let
+`ay2sn_8914()` turn them into an 8910's. Its clock is the console's
+half, as ay2sn needs.
+
+```c
+static uint8_t ay[16];                      // in the AY-3-8910's order
+static uint32_t ay_env_restarts;
+
+// the CPU's access to the chip's 16 registers ($01F0-$01FF on the Intellivision)
+const int r = ay2sn_8914_reg(offset);
+if (write) { ay[r] = data; if (r == 13) ay_env_restarts++; }
+else return ay[r] & ay2sn_8914_mask(r);     // what a read gives back (MAME's mask)
+
+// each frame
+uint8_t r8910[16];
+ay2sn_8914(&snd, ay, ay_env_restarts, r8910);
+const ay2sn_in_t in = {r8910, ay_env_restarts, NULL, 0, NULL};
+const int n = ay2sn_frame(&snd, &in, psg);
+```
+
+Fields 2 and 1 become a fixed volume for the frame, from the envelope's
+level as `ay2sn_frame()` works it out (a buzz: its average). So a voice
+with its tone off plays the envelope as a wave only at field 3.
+
+A second 8914 (the ECS's) is three more voices: its tones and volumes as
+`extra`, the levels from `ay2sn_env_level()` for its envelope.
+
 ## What it does
 
 - **Tones.** The AY runs at half the console's clock and divides by 16,
@@ -139,7 +172,10 @@ than 60 times a second. The SCC's waveforms are square waves here.
 
 The cart's MSX plugin (`parrot-plugin-msx` at 1909886, version 0.1.5,
 `src/sound.c`). The plugin as a whole is GPL-3.0 because of its Z80
-core, but this file was written for Parrot Cart and is MIT here.
+core, but this file was written for Parrot Cart and is MIT here. The
+AY-3-8914 came from the Intellivision plugin's `src/intvcv.c`, with the
+envelope fields worked out at ay2sn's envelope time instead of the
+plugin's own. `ay2sn_frame()` didn't change for it.
 
 What changed on the way:
 
@@ -184,6 +220,9 @@ keeps them, and checks what the console then plays:
 - By hand: the AY's lowest notes (1,023, 1,024, 1,025, 1,500, 2,048,
   4,095), the envelope as a wave, a ColecoVision bass on periodic noise
   with tone 3 silent, and MAME's SN76489A at power on.
+- The AY-3-8914, by hand: MAME's register order and masks, the three
+  envelope fields on a held envelope, a volume in field 0, the same
+  registers on an 8910, a buzz, and a restart.
 
 Each kind runs with `full` on and off. Before the first commit it ran 2
 million frames of each on two more seeds as well (`/tmp/ay2sn-test

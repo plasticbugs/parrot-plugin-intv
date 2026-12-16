@@ -3,7 +3,8 @@
 #
 # 1. dump.lua runs in a fake MAME (selftest/fake_mame.lua, on the kit's own
 #    Lua) and model.c writes the same made-up board with mame_compare.h: the
-#    dumps, pictures and write logs must be the same bytes.
+#    dumps, pictures and write logs must be the same bytes. Masks without
+#    0x and a script of the user's (MC_LUA) leave the dump the same.
 # 2. compare.py passes them, and catches each kind of difference model.c can
 #    put in (or lets it pass, for a one-frame glitch and the registers).
 # 3. The same with the video parts (selftest/video.desc): save-state items,
@@ -14,9 +15,10 @@
 #    turned by mame.rot (dump.lua's, from the screen's orientation) or a
 #    model's .rot, or by --rot, and not at all for a .pix without one.
 # 5. mame-dump.sh, with a stand-in `mame` that writes down how it was run,
-#    passes every headless flag and a time limit, and copies the zip in;
-#    -media passes a cartridge and a slot before them, and refuses options
-#    that would change how MAME runs.
+#    passes every headless flag and a time limit, and copies the zips in
+#    (the set as SYSTEM.zip, wherever it comes); -media passes a cartridge
+#    and a slot before them, and refuses options that would change how MAME
+#    runs; -hash and -lua reach MAME and dump.lua.
 # 6. mame-trace.sh, with a stand-in `mame` that runs the fake MAME with a
 #    fake debugger (as MAME 0.288's: tracelog writes for the CPU it shows),
 #    writes each CPU's trace with its registers, a run each, and the dasm.
@@ -31,6 +33,8 @@ st=$here/selftest
 desc=$st/selftest.desc
 fails=0
 fail() { echo "FAIL: $*"; fails=$((fails + 1)); }
+nl='
+'
 ok() { echo "ok: $*"; }
 
 # ---- the two sides
@@ -62,6 +66,25 @@ n=$(wc -l < "$work/a/mame.taps" | tr -d ' ')
 { cat "$desc"; echo "frames_by_time 1"; } > "$work/bytime.desc"
 run_mame "$work/t" "$work/bytime.desc" || fail "dump.lua with frames_by_time"
 cmp -s "$work/a/mame.dump" "$work/t/mame.dump" && ok "frames_by_time numbers the frames the same" || fail "frames_by_time"
+
+# input masks in hex without 0x (as the script's values are): the same
+sed 's/^input in0 :IN0 0x01 0x02/input in0 :IN0 01 2/' "$desc" > "$work/bare.desc"
+grep -q '^input in0 :IN0 01 2' "$work/bare.desc" || fail "the self-test's description has no input line to change"
+run_mame "$work/h" "$work/bare.desc" || fail "dump.lua with masks without 0x"
+cmp -s "$work/a/mame.dump" "$work/h/mame.dump" && ok "input masks without 0x read as hex: the same dump" || fail "masks without 0x"
+
+# a script of the user's (MC_LUA): run once, its frame(n) at each frame
+# after the events, and the dump the same
+cat > "$work/user.lua" <<'EOF2'
+local log = assert(io.open(os.getenv("MC_OUT") .. "/user.txt", "a"))
+log:write("start\n")
+return { frame = function(n) log:write(n, "\n") if n == 12 then log:close() end end }
+EOF2
+mkdir -p "$work/u"
+(MC_LUA="$work/user.lua"; export MC_LUA; run_mame "$work/u" "$desc") || fail "dump.lua with MC_LUA"
+[ "$(tr '\n' ' ' < "$work/u/user.txt")" = "start 1 2 3 4 5 6 7 8 9 10 11 12 " ] && cmp -s "$work/a/mame.dump" "$work/u/mame.dump" &&
+    ok "MC_LUA: the user's script ran once, its frame(n) for frames 1 to 12, and the dump is the same" ||
+    fail "MC_LUA: $(tr '\n' ' ' < "$work/u/user.txt")"
 
 # ---- compare.py: what passes and what fails (cdesc, the run ca and the
 # model's options mextra: selftest.desc first, then the video parts)
@@ -214,12 +237,13 @@ mkdir -p "$work/bin" "$work/w"
 cat > "$work/bin/mame" <<'EOF'
 #!/bin/sh
 { echo "SDL_VIDEODRIVER=$SDL_VIDEODRIVER"; for a in "$@"; do echo "$a"; done; } > "$MC_OUT/args.txt"
-while [ $# -gt 0 ]; do [ "$1" = -rompath ] && ls "$2" > "$MC_OUT/rompath.txt"; shift; done
+printf '%s\n' "$MC_LUA" > "$MC_OUT/lua.txt"
+while [ $# -gt 0 ]; do [ "$1" = -rompath ] && { ls "$2" > "$MC_OUT/rompath.txt"; cat "$2/fakeboard.zip" > "$MC_OUT/set.txt"; }; shift; done
 [ -n "$FAKE_MAME_FAIL" ] || echo "frames $MC_FRAMES" > "$MC_OUT/mame.done"
 EOF
 chmod +x "$work/bin/mame"
-echo zip > "$work/w/some-set.zip"
-echo zip > "$work/w/parent.zip"
+echo set > "$work/w/some-set.zip"
+echo parent > "$work/w/parent.zip"
 PATH="$work/bin:$PATH" "$here/mame-dump.sh" "$desc" "$work/w/out" -roms "$work/w/some-set.zip" -roms "$work/w/parent.zip" \
     -script "$work/script.txt" > /dev/null || fail "mame-dump.sh with the stand-in"
 args=$work/w/out/args.txt
@@ -232,8 +256,25 @@ done
 grep -qx -- -fullscreen "$args" && fail "mame-dump.sh passed -fullscreen"
 secs=$(sed -n '/^-seconds_to_run$/{n;p;}' "$args")
 [ "$secs" = 31 ] && ok "-seconds_to_run 31 for 12 frames at 60 a second" || fail "-seconds_to_run $secs"
-[ "$(tr '\n' ' ' < "$work/w/out/rompath.txt")" = "cfg fakeboard.zip nvram parent.zip snap " ] &&
-    ok "the rompath has the set as fakeboard.zip and the parent under its name" || fail "rompath: $(cat "$work/w/out/rompath.txt")"
+[ "$(tr '\n' ' ' < "$work/w/out/rompath.txt")" = "cfg fakeboard.zip nvram parent.zip snap some-set.zip " ] &&
+    [ "$(cat "$work/w/out/set.txt")" = set ] &&
+    ok "the rompath has the set as fakeboard.zip, and each zip under its name" || fail "rompath: $(cat "$work/w/out/rompath.txt")"
+# a zip named for the system is the set, wherever it comes: the first isn't renamed
+mkdir -p "$work/w/named"
+echo named > "$work/w/named/fakeboard.zip"
+PATH="$work/bin:$PATH" "$here/mame-dump.sh" "$desc" "$work/w/outn" -roms "$work/w/parent.zip" -roms "$work/w/named/fakeboard.zip" \
+    > /dev/null || fail "mame-dump.sh with the set's zip second"
+[ "$(tr '\n' ' ' < "$work/w/outn/rompath.txt")" = "cfg fakeboard.zip nvram parent.zip snap " ] &&
+    [ "$(cat "$work/w/outn/set.txt")" = named ] &&
+    ok "a zip named for the system is the set, after a parent's" || fail "rompath with the set second: $(cat "$work/w/outn/rompath.txt")"
+# -hash and -lua
+mkdir -p "$work/w/hash"
+PATH="$work/bin:$PATH" "$here/mame-dump.sh" "$desc" "$work/w/outh" -roms "$work/w/some-set.zip" -hash "$work/w/hash" \
+    -lua "$work/user.lua" -lua "$st/gc_check.lua" > /dev/null || fail "mame-dump.sh -hash -lua"
+[ "$(sed -n '/^-hashpath$/{n;p;}' "$work/w/outh/args.txt")" = "$(cd "$work/w/hash" && pwd)" ] &&
+    [ "$(cat "$work/w/outh/lua.txt")" = "$(cd "$work" && pwd)/user.lua$nl$st/gc_check.lua" ] &&
+    ok "mame-dump.sh -hash gives MAME -hashpath, -lua the scripts in MC_LUA" ||
+    fail "mame-dump.sh -hash -lua: $(tr '\n' ' ' < "$work/w/outh/args.txt") / $(cat "$work/w/outh/lua.txt")"
 set +e
 FAKE_MAME_FAIL=1 PATH="$work/bin:$PATH" "$here/mame-dump.sh" "$desc" "$work/w/out2" -roms "$work/w/some-set.zip" > /dev/null 2>&1
 got=$?

@@ -15,8 +15,11 @@
 --   MC_OUT/mame.rot   how MAME turns the screen's pictures to show them
 --                     ("rot 180"), for pix2png.py and png256.py
 -- and applies the input script's events for that frame. The environment:
--- MC_DESC (the description), MC_OUT, MC_FRAMES, MC_SCRIPT, MC_PIXEVERY, and
--- MC_TRACE for traces (trace.lua, through mame-trace.sh).
+-- MC_DESC (the description), MC_OUT, MC_FRAMES, MC_SCRIPT, MC_PIXEVERY,
+-- MC_TRACE for traces (trace.lua, through mame-trace.sh), and MC_LUA:
+-- scripts of the user's (mame-dump.sh -lua), a path a line, each run once
+-- after the set up. One that returns a table with frame(n) has it called
+-- at each frame's end, after frame n's events.
 --
 -- Script lines are "frame name hex": the description's input of that name
 -- (its fields by mask), or a port's tag (every field of the port by its
@@ -51,6 +54,13 @@ if not _G.mc_dump then
   local function int(s, what)
     local v = math.tointeger(tonumber(s or ""))
     if not v then fail(descname .. ": " .. what .. " is not a whole number: " .. tostring(s)) end
+    return v
+  end
+  -- a mask is hex, with 0x or without, as the script's values are
+  local function hex(s, what)
+    local v = s and s:match("^0[xX](%x+)$") or (s and s:match("^(%x+)$"))
+    v = v and math.tointeger(tonumber(v, 16))
+    if not v then fail(descname .. ": " .. what .. " is not a hex number: " .. tostring(s)) end
     return v
   end
   local lineno = 0
@@ -98,7 +108,7 @@ if not _G.mc_dump then
       elseif word == "input" then
         -- input NAME PORT MASK ...
         local masks = {}
-        for i = 3, #a do masks[#masks + 1] = int(a[i], "a mask") end
+        for i = 3, #a do masks[#masks + 1] = hex(a[i], "a mask") end
         if not a[2] or #masks == 0 then fail(at .. ": input NAME PORT MASK ...") end
         desc.inputs[a[1]] = { port = a[2], masks = masks }
       elseif word == "tap" then
@@ -335,6 +345,14 @@ if not _G.mc_dump then
   end
   if tracer then tracer.frame(0) end    -- (a trace from power on starts here)
 
+  -- ---- the user's scripts (MC_LUA), once each, kept in mc_keep with what
+  -- they return
+  _G.mc_keep.user = {}
+  for path in (getenv("MC_LUA") or ""):gmatch("[^\n]+") do
+    local r = dofile(path)
+    _G.mc_keep.user[#_G.mc_keep.user + 1] = r
+  end
+
   -- ---- each frame. With -debug, MAME calls frame_done once at time 0 as
   -- well: a call before 1 ms, or a second one at the same time, is not a frame.
   local last_t
@@ -360,6 +378,9 @@ if not _G.mc_dump then
       pix:write(string.pack("<I4I2I2", n, w or 0, h or 0), px)
     end
     for _, e in ipairs(events[n] or {}) do e[1](e[2]) end
+    for _, u in ipairs(_G.mc_keep.user) do
+      if type(u) == "table" and u.frame then u.frame(n) end
+    end
     if tracer then tracer.frame(n) end
     local t = { desc.magic, string.pack("<I4", n) }
     for i = 1, #readers do t[#t + 1] = readers[i]() end

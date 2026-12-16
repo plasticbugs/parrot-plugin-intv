@@ -20,6 +20,8 @@
 #   -seconds N         mame-dump.sh's time limit
 #   -media OPT VALUE   a media or slot option, as mame-dump.sh (-media cart
 #                      game.col, -media exp sgm). Again for more
+#   -hash DIR          MAME's hash folder, as mame-dump.sh
+#   -lua FILE          a Lua script of yours, as mame-dump.sh. Again for more
 #
 # OUTDIR gets trace-TAG.txt for each CPU, dasm-TAG-FIRST-LAST.txt for each
 # dasm, and the run's mame.dump, mame.taps and mame.done.
@@ -32,7 +34,7 @@
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 die() { echo "mame-trace.sh: $*" >&2; exit 2; }
-[ $# -ge 2 ] || die "usage: mame-trace.sh DESC OUTDIR [-roms ZIP]... [-from F] [-frames N] [-cpu TAG[=REG:SIZE,...]]... [-dasm TAG FIRST LAST]... [-script FILE] [-loops] [-seconds N] [-media OPT VALUE]..."
+[ $# -ge 2 ] || die "usage: mame-trace.sh DESC OUTDIR [-roms ZIP]... [-from F] [-frames N] [-cpu TAG[=REG:SIZE,...]]... [-dasm TAG FIRST LAST]... [-script FILE] [-loops] [-seconds N] [-media OPT VALUE]... [-hash DIR] [-lua FILE]..."
 desc=$1; out=$2; shift 2
 [ -f "$desc" ] || die "no description $desc"
 abs() { (cd "$(dirname "$1")" && echo "$(pwd)/$(basename "$1")"); }
@@ -55,6 +57,11 @@ while [ $# -gt 0 ]; do
         case $2$3 in *"$nl"*) die "-media: a new line" ;; esac
         v=$3; [ ! -f "$v" ] || v=$(abs "$v")      # (MAME runs in another folder)
         media="${media:+$media$nl}-media$nl$2$nl$v"; shift 3 ;;
+    -hash) [ $# -ge 2 ] && [ -d "$2" ] || die "-hash needs MAME's hash folder"
+        media="${media:+$media$nl}-hash$nl$(cd "$2" && pwd)"; shift 2 ;;
+    -lua) [ $# -ge 2 ] && [ -f "$2" ] || die "-lua needs a Lua file"
+        case $2 in *"$nl"*) die "-lua: a new line" ;; esac
+        media="${media:+$media$nl}-lua$nl$(abs "$2")"; shift 2 ;;
     *) die "what is $1?" ;;
     esac
 done

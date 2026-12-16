@@ -11,9 +11,12 @@
 //      colours already (nescv_band_cols with no table): those cells change,
 //      the rest keep the first picture's
 //   3. a row in three colours: it loses one, and the clash is counted
+//   4. with NESCV_PCM, a whole picture through lists with samples, the
+//      caller's writes with it, then the lists after and plain lists
 // and through it all the sound bytes reach the PSG once a frame, and the
-// pattern index matches the slots. Built twice by lib/test.sh, with and
-// without NESCV_FAST_KEYS. Prints "lib/nescv: ok" and exits 0.
+// pattern index matches the slots. Built three times by lib/test.sh: as
+// it is, with NESCV_FAST_KEYS, and with NESCV_PCM (and lib/arcade's
+// arclist.c). Prints "lib/nescv: ok" and exits 0.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,7 +26,7 @@
 static nescv_t enc;                     // (big: the memo and the index)
 static uint8_t list[NESCV_LIST_MAX];
 static uint8_t vram[0x4000], reg[8];
-static uint8_t psg_got[64];
+static uint8_t psg_got[2048];            // (a list with samples has hundreds)
 static int psg_n, fails;
 
 #define CHECK(cond, ...) do { if (!(cond)) { fails++; printf("lib/nescv: " __VA_ARGS__); printf("\n"); } } while (0)
@@ -161,6 +164,56 @@ int main(void) {
     // (11 is nearer 6 than 2, so it shows as 6)
     CHECK(kept[2] == 3 && kept[6] == 5 && kept[11] == 0, "the row shows %d, %d and %d of 2, 6 and 11", kept[2], kept[6], kept[11]);
 
+#ifdef NESCV_PCM
+    // 4. lists with samples: a new picture, with a sprite of the caller's
+    // and a register, through lists back to back; then the two lists
+    // after, then plain lists. Each list with samples: registers only in
+    // its blank part, 100 sound commands, as long as lib/arcade makes them
+    static arc_pcm_t pcm;
+    pcm.ns = 3;
+    for (int k = 0; k < ARC_PCM_N; k++) pcm.s[k][0] = 0x90, pcm.s[k][1] = 0xB0, pcm.s[k][2] = (uint8_t)(0xD0 | (k & 15));
+    for (int y = 0; y < 192; y++)
+        for (int x = 0; x < 256; x++) {
+            const int a = 1 + ((x >> 4) + 3 * (y >> 3)) % 15, b = 1 + (a + 5) % 15;
+            want[y][x] = part[y][x] = (uint8_t)(((x + 2 * y) % 3) ? a : b);
+        }
+    CHECK(nescv_wants_picture(&enc), "no picture wanted after picture 3");
+    for (int r = 0; r < NESCV_ROWS; r++) nescv_band(&enc, r, &part[r * 8][0], 256, NULL);
+    nescv_band_done(&enc, 4, 5);
+    static const uint8_t spr[4] = {0x40, 0x50, 0x00, 0x0F};
+    CHECK(nescv_vram(&enc, 0x1B00, spr, 4) && nescv_reg(&enc, 1, 0xE2), "the caller's writes not taken");
+    int lists = 0, worst = 0, best = 1 << 30;
+    while (enc.shown_index != 4 && lists < 300) {
+        const size_t n = nescv_pcm_list(&enc, &pcm, list);
+        CHECK(n > 0 && n <= NESCV_LIST_MAX, "a list with samples of %zu bytes", n);
+        size_t i = 0;
+        int blank = 1, sounds = 0;
+        uint32_t t = 0;
+        while (i < n) {                 // its parts and its cost, by the kernel's header
+            const uint8_t c = list[i++];
+            if (c == 0) { t += blank ? 54 : 52; if (!blank) break; blank = 0; }
+            else if (c == 1) { CHECK(!blank, "video RAM in the blank part of a list with samples"); t += 106 + 31u * list[i + 2]; i += 3u + list[i + 2]; }
+            else if (c == 2) { sounds++; t += 75 + 52u * list[i]; i += 1u + list[i]; }
+            else { t += 114; i += 2; }
+        }
+        CHECK(sounds == ARC_PCM_N, "%d sound commands in a list with samples", sounds);
+        if ((int)t > worst) worst = (int)t;
+        if ((int)t < best) best = (int)t;
+        run_list(list, n);
+        lists++;
+    }
+    CHECK(enc.shown_index == 4, "picture 4 wasn't on screen after 300 lists with samples");
+    CHECK(best >= ARC_PCM_LIST_T - 30 && worst <= ARC_PCM_LIST_T + 52 * 6, "lists with samples of %d to %d T", best, worst);
+    CHECK(differences() == 0, "picture 4 isn't what was sent");
+    CHECK(vram[0x1B00] == 0x40 && vram[0x1B03] == 0x0F && reg[1] == 0xE2, "the caller's writes didn't arrive");
+    for (int j = 0; j < 2; j++) {
+        static const uint8_t quiet[4] = {0x9F, 0xBF, 0xDF, 0xFF};
+        run_list(list, arc_list_after(list, quiet, 4));
+    }
+    for (int k = 0; k < 10; k++) run_list(list, nescv_tv_frame(&enc, NULL, 0, list));
+    CHECK(differences() == 0, "picture 4 changed in plain lists after the samples");
+    printf("lib/nescv: a new picture in %d lists with samples (%d to %d T each)\n", lists, best, worst);
+#endif
     CHECK(nescv_check_index(&enc) == 0, "%d index entries point at the wrong slot", nescv_check_index(&enc));
     if (fails) {
         printf("lib/nescv: %d failed\n", fails);

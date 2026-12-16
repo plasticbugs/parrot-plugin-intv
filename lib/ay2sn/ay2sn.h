@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Parrot Cart contributors
 //
 // ay2sn.h -- an emulated machine's sound on the console's SN76489, once a
-// frame: an AY-3-8910 (an MSX's, a Super Game Module's), more square voices
+// frame: an AY-3-8910 (an MSX's, a Super Game Module's) or AY-3-8914 (an
+// Intellivision's, ay2sn_8914), more square voices
 // (an SCC's five, or the three tones of the machine's SN76489), and that
 // SN76489's noise, turned into the bytes that bring the
 // console's chip nearest to them.
@@ -88,6 +89,34 @@ int ay2sn_frame(ay2sn_t *s, const ay2sn_in_t *in, uint8_t out[AY2SN_OUT_MAX]);
 
 // the AY's envelope level (0-15) t AY clocks after it started
 int ay2sn_env_level(uint8_t shape, uint16_t period, uint32_t t);
+
+// An AY-3-8914 (the Intellivision's, and its ECS's): an AY-3-8910 with its
+// registers in another order, and a 2-bit envelope field in each volume
+// register (bits 4-5: 0 the volume in bits 0-3, 3 the envelope, 2 and 1
+// the envelope's level halved and quartered, as MAME has it). Keep its
+// registers in the 8910's order:
+//
+//   const int r = ay2sn_8914_reg(offset);            // a write
+//   regs[r] = data;                                  // (13: count the envelope's restart)
+//   return regs[r] & ay2sn_8914_mask(r);             // a read
+//
+// and each frame turn them into an 8910's for ay2sn_frame:
+//
+//   uint8_t r8910[16];
+//   ay2sn_8914(&snd, regs, env_restarts, r8910);
+//   const ay2sn_in_t in = {r8910, env_restarts, NULL, 0, NULL};
+// the 8910's register for the 8914's register offset & 15 (MAME's mapping8914to8910:
+// 0, 2, 4, 11, 1, 3, 5, 12, 7, 6, 13, 8, 9, 10, 14, 15)
+static inline int ay2sn_8914_reg(unsigned offset) { return (int)(0xFEA98D67C531B420ull >> (4 * (offset & 15)) & 15); }
+// the bits a read of the 8910's register r gives back (MAME's mask for the 8914)
+static inline uint8_t ay2sn_8914_mask(int r) {
+    return r == 1 || r == 3 || r == 5 || r == 13 ? 0x0F : r == 6 ? 0x1F : r >= 8 && r <= 10 ? 0x3F : 0xFF;
+}
+// The 8914's registers (in the 8910's order) as an 8910's, with the same
+// env_restarts as the ay2sn_frame call that follows: field 3 the envelope,
+// fields 2 and 1 a fixed volume, the envelope's level at this frame (as
+// ay2sn_frame works it out) halved or quartered.
+void ay2sn_8914(const ay2sn_t *s, const uint8_t ay8914[16], uint32_t env_restarts, uint8_t ay[16]);
 
 // A Konami SCC's five voices as extra voices: scc is its registers as
 // written ($9800-$988F: periods at $80, volumes at $8A, the enable bits at

@@ -437,6 +437,73 @@ static void test_cases(void) {
         CHECK(apply(&con, out, n) && psg_period(&con, 0) == 160 && psg_att(&con, 0) == AY_ATT[12], "the envelope as a wave: %u at %u",
               psg_period(&con, 0), psg_att(&con, 0));
     }
+    // an AY-3-8914: MAME's register order and masks (ay8910.cpp's mapping8914to8910, and read_data's masks)
+    {
+        static const uint8_t MAP[16] = {0, 2, 4, 11, 1, 3, 5, 12, 7, 6, 13, 8, 9, 10, 14, 15};
+        static const uint8_t MASK[16] = {0xff, 0x0f, 0xff, 0x0f, 0xff, 0x0f, 0x1f, 0xff, 0x3f, 0x3f, 0x3f, 0xff, 0xff, 0x0f, 0xff, 0xff};
+        for (int i = 0; i < 16; i++) {
+            CHECK(ay2sn_8914_reg((unsigned)i) == MAP[i] && ay2sn_8914_reg((unsigned)i + 16) == MAP[i], "the 8914's register %d", i);
+            CHECK(ay2sn_8914_mask(i) == MASK[i], "the 8914's mask for register %d", i);
+        }
+    }
+    // its envelope field: an envelope that rises and holds at 15, then the
+    // three voices at field 3 (15), 2 (7) and 1 (3); and field 0, a volume.
+    // The same registers as an 8910's: bit 4 the envelope, else the volume
+    for (int chip = 0; chip < 2; chip++) {
+        ay2sn_reset(&s);
+        memset(&con, 0, sizeof con);
+        memset(ay, 0, sizeof ay);
+        ay[7] = 0xF8;                           // three tones
+        ay[0] = 100, ay[2] = 200, ay[4] = 44, ay[5] = 1;   // 100, 200, 300
+        ay[8] = 0x30, ay[9] = 0x20, ay[10] = 0x10;
+        ay[11] = 1;
+        ay[13] = 0x0D;                          // up, then hold
+        uint8_t r[16];
+        int n = 0;
+        for (int f = 0; f < 3; f++) {
+            if (chip) ay2sn_8914(&s, ay, 1, r);
+            else memcpy(r, ay, 16);
+            const ay2sn_in_t in = {r, 1, NULL, 0, NULL};
+            n = ay2sn_frame(&s, &in, out);
+            CHECK(apply(&con, out, n), "8914 envelope field: bytes");
+        }
+        int att[3] = {15, 15, 15};
+        for (int c = 0; c < 3; c++)
+            for (int k = 0; k < 3; k++)
+                if (psg_period(&con, k) == 100u * (c + 1) && psg_att(&con, k) < 15) att[c] = (int)psg_att(&con, k);
+        if (chip) CHECK(att[0] == AY_ATT[15] && att[1] == AY_ATT[7] && att[2] == AY_ATT[3], "8914 fields 3, 2, 1: %d %d %d", att[0], att[1], att[2]);
+        else CHECK(att[0] == AY_ATT[15] && att[1] == 15 && att[2] == AY_ATT[15], "8910 with the same registers: %d %d %d", att[0], att[1], att[2]);
+        ay[8] = 0x0C;                           // field 0: volume 12
+        if (chip) ay2sn_8914(&s, ay, 1, r);
+        else memcpy(r, ay, 16);
+        const ay2sn_in_t in = {r, 1, NULL, 0, NULL};
+        n = ay2sn_frame(&s, &in, out);
+        CHECK(apply(&con, out, n), "8914 field 0: bytes");
+        bool found = false;
+        for (int k = 0; k < 3; k++) found |= psg_period(&con, k) == 100 && psg_att(&con, k) == AY_ATT[12];
+        CHECK(found, "chip %d: a volume of 12", chip);
+    }
+    // a buzz: field 3 is the envelope (here as the wave, tone off), field 1
+    // its average quartered; and a restart this frame starts it again
+    ay2sn_reset(&s);
+    memset(ay, 0, sizeof ay);
+    ay[7] = 0xFF;
+    ay[8] = 0x30, ay[9] = 0x10;
+    ay[11] = 10;
+    ay[13] = 8;
+    {
+        uint8_t r[16];
+        ay2sn_8914(&s, ay, 1, r);
+        CHECK(r[8] == 0x10 && r[9] == 10 >> 2 && r[7] == 0xFF && r[11] == 10, "8914 buzz: %02X %02X", r[8], r[9]);
+        ay[13] = 0x0D, ay[11] = 0, ay[12] = 0x10;    // slow, from 0 up
+        const ay2sn_in_t in = {r, 1, NULL, 0, NULL};
+        (void)ay2sn_frame(&s, &in, out);
+        for (int f = 0; f < 20; f++) (void)ay2sn_frame(&s, &in, out);
+        ay2sn_8914(&s, ay, 1, r);
+        const int high = r[9];
+        ay2sn_8914(&s, ay, 2, r);
+        CHECK(high > 0 && r[9] == 0, "8914 restart: %d before, %d after", high, r[9]);
+    }
     // a ColecoVision's periodic noise on tone 3 for a bass, with tone 3 silent
     ay2sn_reset(&s);
     memset(&con, 0, sizeof con);

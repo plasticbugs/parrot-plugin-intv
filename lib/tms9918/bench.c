@@ -9,6 +9,10 @@
 // OTIR goes, 21 cycles a byte), the screen on. Then the frame's status,
 // sound bytes and list, as a plugin makes them.
 //
+// -DBENCH_PCM makes every list one with samples (mirrorpcm.h): a tone
+// through lib/arcade's DAC, the picture between the samples (build
+// lib/tms9918/mirrorpcm.c, lib/arcade/arclist.c and arcdac.c too).
+//
 // -DBENCH_TURNS turns m.sprite_turns on: the random tables crowd lines, but
 // they change every frame, so they hardly ever take turns, and it's the cost
 // of watching for a sprite kept out. -DBENCH_TURNS=2 makes the sprite table
@@ -20,6 +24,11 @@
 #include "benchclock.h"
 #include "tms9918/mirror.h"
 #include "tms9918/tms.h"
+#ifdef BENCH_PCM
+#include "arcade/arcdac.h"
+#include "tms9918/mirrorpcm.h"
+static arc_dac_t dac;
+#endif
 
 uint8_t bench_data[4];
 
@@ -76,10 +85,19 @@ static void bench_list(void) {
     for (int i = 0; i < 4; i++) ay[rnd() & 15] = (uint8_t)rnd();
     tms_vblank(&t);
     (void)tms_read_status(&t);
+#ifdef BENCH_PCM
+    int16_t s[ARC_PCM_N];                       // a tone, a triangle wave
+    for (int k = 0; k < ARC_PCM_N; k++) {
+        const int ph = (int)((frame * ARC_PCM_N + (uint32_t)k) * 37 & 255);
+        s[k] = (int16_t)((ph < 128 ? ph : 255 - ph) * 256 - 16384);
+    }
+    (void)mirror_pcm_list(&m, &t, arc_dac_samples(&dac, s, ARC_PCM_N), list);
+#else
     const ay2sn_in_t in = {ay, frame / 16, NULL, 0, NULL};
     uint8_t psg[AY2SN_OUT_MAX];
     const int n = ay2sn_frame(&snd, &in, psg);
     (void)mirror_frame(&m, &t, psg, n, list);
+#endif
 }
 
 #ifdef BENCH_HOST
@@ -109,6 +127,9 @@ int main(void) {
     m.sprite_turns = true;                      // -DBENCH_TURNS: more than 4 on a line take turns (above)
 #endif
     ay2sn_reset(&snd);
+#ifdef BENCH_PCM
+    arc_dac_init(&dac);
+#endif
     ay[7] = 0xB8;
     ctrl(0x02, 0x80);                           // Graphics II, as most games
     ctrl(0xE2, 0x81);

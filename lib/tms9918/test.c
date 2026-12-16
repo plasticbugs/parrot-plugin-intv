@@ -28,10 +28,14 @@
 //             status read mid-picture, made by hand, then random changes at
 //             random lines through the ports against tms9928a.cpp's
 //             update_line run a line at a time
+//   pcm       lists with samples (mirrorpcm.h) in turns with plain lists,
+//             the traffic going on: each by the kernel's rules and its
+//             costs, the samples at their times, the console the mirror's
+//             copy, and the machine once the traffic stops
 //
 // From the kit's folder (lib/test.sh builds it the same way):
-//   cc -std=c11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -I lib
-//       lib/tms9918/test.c lib/tms9918/tms.c lib/tms9918/mirror.c -o /tmp/tms-test
+//   cc -std=c11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -I lib lib/tms9918/test.c lib/tms9918/tms.c
+//       lib/tms9918/mirror.c lib/tms9918/mirrorpcm.c lib/arcade/arclist.c -o /tmp/tms-test
 //   (one command, on two lines here)
 //   /tmp/tms-test                  # 4,000 frames of traffic each way, seed 1
 //   /tmp/tms-test 100000 7         # 100,000 frames, seed 7
@@ -40,6 +44,7 @@
 #include <string.h>
 
 #include "tms9918/mirror.h"
+#include "tms9918/mirrorpcm.h"
 #include "tms9918/tms.h"
 
 static int fails;
@@ -626,6 +631,127 @@ static void test_hold(void) {
     printf("lib/tms9918: 16K new with the screen off and on again: the console's held off %d frames (%d when it can't "
            "catch up); a moved name table waited %d frames\n",
            off1, off, waited);
+}
+
+// ---- samples, back to back (mirrorpcm.h) ------------------------------------------------
+// Turns of plain lists and lists with samples, with the traffic going on:
+// each list with samples by the kernel's rules, its blank part registers
+// only, 100 sound commands at their times (the first two may wait for the
+// registers), as long as lib/arcade makes them (and over a frame in MAME);
+// the console the mirror's copy after every list; the two lists after the
+// samples sound only; and the console the machine once the traffic stops.
+static arc_pcm_t pcm;
+static void random_pcm(void) {
+    pcm.ns = 3;
+    for (int k = 0; k < ARC_PCM_N; k++)
+        for (int j = 0; j < 3; j++) pcm.s[k][j] = (uint8_t)(0x90 | j << 5 | below(16));
+    pcm.nmore = 0;
+    for (int g = (int)below(4); g > 0; g--) {   // tone writes: a latch byte and a data byte
+        pcm.more[pcm.nmore++] = (uint8_t)(0x80 | below(3) << 5 | below(16));
+        pcm.more[pcm.nmore++] = (uint8_t)below(64);
+    }
+}
+
+static void test_pcm(int frames) {
+    start_mirror(0);
+    stats_t st = {0};
+    int pcm_lists = 0, after_lists = 0, worst_late = 0, worst_early = 0, min_period = 999999, regs_sent = 0;
+    uint32_t sent = 0, resent = 0;
+    int f = 0;
+    bool b2b = false;
+    while (f < frames) {
+        const int run = 20 + (int)below(200);
+        const bool samples = below(2);
+        for (int i = 0; i < run && f < frames; i++, f++) {
+            if (!samples) {
+                if (b2b) {                      // the two lists after the samples
+                    for (int j = 0; j < 2; j++) {
+                        const uint8_t quiet[4] = {0x9F, 0xBF, 0xDF, 0xFF};
+                        const size_t n = arc_list_after(list, quiet, 4);
+                        uint32_t blank_t = 0, all_t = 0;
+                        CHECK(play(list, n, 0, &blank_t, &all_t) && blank_t == 54 && all_t < 1000, "an after-list: %u T", all_t);
+                        after_lists++;
+                    }
+                    b2b = false;
+                }
+                if (!one_frame(&st, true)) return;
+                continue;
+            }
+            traffic();
+            tms_vblank(&t);
+            if (tms_irq(&t) && below(2)) (void)tms_read_status(&t);
+            random_pcm();
+            uint8_t before[8];
+            memcpy(before, m.reg, 8);
+            const size_t n = mirror_pcm_list(&m, &t, &pcm, list);
+            b2b = true;
+            pcm_lists++;
+            sent += m.bytes;
+            resent += m.resent;
+            uint32_t blank_t = 0, all_t = 0;
+            const bool ok = play(list, n, 0, &blank_t, &all_t);
+            CHECK(ok, "list %d with samples: one the kernel can't run", pcm_lists);
+            if (!ok) return;
+            // its blank part: registers only; then the samples' times
+            size_t i2 = 0;
+            int nregs = 0, nsound = 0, sound_bytes = 0;
+            uint32_t c = 0;
+            bool blank = true;
+            while (i2 < n) {
+                const uint8_t op = list[i2++];
+                if (op == 0) {
+                    c += blank ? 54 : 52;
+                    if (!blank) break;
+                    blank = false;
+                } else if (op == 3) {
+                    nregs++;
+                    i2 += 2;
+                    c += 114;
+                } else if (op == 1) {
+                    CHECK(!blank, "list %d with samples: video RAM in its blank part", pcm_lists);
+                    c += 106 + 31u * list[i2 + 2];
+                    i2 += 3u + list[i2 + 2];
+                } else {
+                    if (nsound >= 2) {
+                        const int d = (int)c - (int)arc_pcm_at(nsound);
+                        if (d > worst_late) worst_late = d;
+                        if (-d > worst_early) worst_early = -d;
+                    }
+                    CHECK(nsound >= ARC_PCM_N || list[i2 + 1] == pcm.s[nsound][0], "list %d: sample %d's bytes", pcm_lists, nsound);
+                    nsound++;
+                    sound_bytes += list[i2];
+                    c += 75 + 52u * list[i2];
+                    i2 += 1u + list[i2];
+                }
+            }
+            CHECK(nregs >= 1 && nregs <= MIRROR_PCM_REGS, "list %d with samples: %d registers", pcm_lists, nregs);
+            regs_sent += nregs;
+            CHECK(nsound == ARC_PCM_N, "list %d with samples: %d sound commands", pcm_lists, nsound);
+            CHECK(all_t >= ARC_PCM_LIST_T - 30 && all_t <= ARC_PCM_LIST_T + 52 * 6, "list %d with samples: %u T", pcm_lists, all_t);
+            const int period = 354 + (int)all_t - sound_bytes + 105;   // MAME: a sound byte a cycle less, the kernel between lists, the NMI
+            if (period < min_period) min_period = period;
+            CHECK(period > 262 * 228, "list %d with samples: %d T in MAME, under a frame", pcm_lists, period);
+            CHECK(!memcmp(con_vram, m.vram, sizeof con_vram), "list %d with samples: the mirror's copy isn't the console's", pcm_lists);
+            CHECK(!memcmp(con_reg, m.reg, 8), "list %d with samples: the registers aren't the console's", pcm_lists);
+            (void)before;
+            frame_no++;
+        }
+    }
+    int quiet = 0;                      // the traffic stops, samples go on
+    while (!same_as_machine() && quiet < 100) {
+        tms_vblank(&t);
+        random_pcm();
+        const size_t n = mirror_pcm_list(&m, &t, &pcm, list);
+        uint32_t blank_t = 0, all_t = 0;
+        CHECK(play(list, n, 0, &blank_t, &all_t), "a quiet list with samples");
+        quiet++;
+    }
+    CHECK(same_as_machine(), "with samples, the console isn't the machine 100 lists after the traffic stopped");
+    printf("lib/tms9918: %d lists, %d of them with samples (%u bytes of video RAM a list, %u sent again, %.2f registers), "
+           "%d after-lists; samples 2-99 at most %d T late, %d early; %d T a list at least in MAME; the same as the "
+           "machine %d lists after the traffic stopped\n",
+           frames, pcm_lists, pcm_lists ? sent / (uint32_t)pcm_lists : 0, pcm_lists ? resent / (uint32_t)pcm_lists : 0,
+           pcm_lists ? (double)regs_sent / pcm_lists : 0.0, after_lists, worst_late, worst_early, min_period, quiet);
 }
 
 // ---- the heal ----------------------------------------------------------------------------
@@ -1252,6 +1378,7 @@ int main(int argc, char **argv) {
     test_status_lines();
     test_status_lines_random(frames * 5);
     test_turns_games();
+    test_pcm(frames);
     if (fails) {
         printf("lib/tms9918: %d FAILED\n", fails);
         return 1;

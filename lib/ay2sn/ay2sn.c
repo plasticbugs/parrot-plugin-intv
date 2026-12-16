@@ -266,3 +266,19 @@ void ay2sn_sn_in(const ay2sn_sn_t *sn, ay2sn_voice_t v[3], ay2sn_noise_t *noise)
     noise->att = (uint8_t)(sn->reg[7] & 15);
     noise->n = (uint16_t)v[2].n;
 }
+
+// ---- the AY-3-8914 -----------------------------------------------------------------------
+void ay2sn_8914(const ay2sn_t *s, const uint8_t ay8914[16], uint32_t env_restarts, uint8_t ay[16]) {
+    memcpy(ay, ay8914, 16);
+    // the envelope's level as ay2sn_frame will have it this frame
+    const uint32_t t = env_restarts != s->env_restarts ? 0 : s->env_t;
+    const uint16_t ep = (uint16_t)(ay[11] | ay[12] << 8);
+    const uint8_t shape = ay[13] & 15;
+    const bool env_fast = (shape & 8) && !(shape & 1) && 256u * (ep ? ep : 1) < AY_FRAME2;
+    const int env = t == 0xFFFFFFFFu ? 0 : env_fast ? 10 : ay2sn_env_level(shape, ep, t + AY_FRAME2 / 4);
+    for (int i = 0; i < 3; i++) {
+        const uint8_t v = ay8914[8 + i];
+        const int field = v >> 4 & 3;   // MAME: the envelope's level >> (3 - field)
+        ay[8 + i] = (uint8_t)(field == 0 ? v & 15 : field == 3 ? 0x10 : env >> (3 - field));
+    }
+}

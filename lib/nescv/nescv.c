@@ -917,6 +917,138 @@ NESCV_HOT size_t nescv_tv_frame(nescv_t *e, const uint8_t *psg, int npsg, uint8_
     return l.n;
 }
 
+#ifdef NESCV_PCM
+// ---- lists with samples, back to back (nescv.h) -------------------------------------
+// The registers go in the blank part (built as a plain list's are, then
+// handed to lib/arcade as pairs). Between the samples, a run in each gap:
+// the caller's video RAM writes, the cells going in (a cell's 16 bytes may
+// take several gaps, and lists: pcm_off), the names into the table not on
+// screen, then the screen as it is, again.
+typedef struct {
+    nescv_t *e;
+    uint8_t x[NESCV_EXTRA_MAX];         // the caller's runs (nescv_vram's commands)
+    uint16_t xn, xi, xoff;
+    int name_i;
+} pcm_fill_t;
+
+// n bytes of the screen as the console has it, from where the last ones ended:
+// the names on screen, then every slot's patterns, then their colours
+static void pcm_resend(nescv_t *e, arc_list_t *l, int n) {
+    uint32_t j = e->pcm_resend;
+    int k;
+    if (j < NESCV_CELLS) {
+        k = NESCV_CELLS - (int)j < n ? NESCV_CELLS - (int)j : n;
+        arc_list_run_bytes(l, (uint16_t)(NAMES[e->front] + j), e->vram_names[e->front] + j, k);
+    } else {
+        const uint32_t a = j - NESCV_CELLS, col = a >= 0x1800, v = col ? a - 0x1800 : a;
+        k = 0x1800 - (int)v < n ? 0x1800 - (int)v : n;
+        uint8_t *d = arc_list_run(l, (uint16_t)((col ? COLOURS : PATTERNS) + v), k);
+        for (int i = 0; i < k; i++) {
+            const uint32_t x = v + (uint32_t)i;
+            d[i] = e->pat[x >> 11][(x >> 3) & 255][(col ? 8 : 0) + (x & 7)];
+        }
+    }
+    j += (uint32_t)k;
+    e->pcm_resend = (uint16_t)(j >= NESCV_CELLS + 0x3000 ? 0 : j);
+    e->stats.refreshed += (uint32_t)k;
+}
+
+static void pcm_fill(void *ctx, arc_list_t *l, uint32_t until) {
+    pcm_fill_t *f = ctx;
+    nescv_t *e = f->e;
+    while (l->t + ARC_RUN_T + ARC_BYTE_T <= until) {
+        int n = (int)((until - l->t - ARC_RUN_T) / ARC_BYTE_T);
+        if (n > 255) n = 255;
+        if (f->xi < f->xn) {                    // the caller's
+            const uint8_t *r = f->x + f->xi;
+            const int len = r[3];
+            int k = len - f->xoff;
+            if (k > n) k = n;
+            arc_list_run_bytes(l, (uint16_t)((r[1] | (r[2] & 0x3F) << 8) + f->xoff), r + 4 + f->xoff, k);
+            f->xoff = (uint16_t)(f->xoff + k);
+            if (f->xoff == len) f->xi = (uint16_t)(f->xi + 4 + len), f->xoff = 0;
+            continue;
+        }
+        if (e->has_target && e->up_head != e->up_tail) {    // a cell into its slot
+            const nescv_upload_t *u = &e->uploads[e->up_head];
+            const uint8_t *cell = e->latest[u->cell];
+            const int o = e->pcm_off;
+            const uint16_t at = (uint16_t)((o < 8 ? PATTERNS : COLOURS) + u->third * 0x800 + u->slot * 8 + (o & 7));
+            int k = 8 - (o & 7);
+            if (k > n) k = n;
+            arc_list_run_bytes(l, at, cell + o, k);
+            e->pcm_off = (uint8_t)(o + k);
+            if (e->pcm_off == 16) {
+                memcpy(e->pat[u->third][u->slot], cell, 16);
+                e->up_head++;
+                e->stats.uploads++;
+                e->pcm_off = 0;
+            }
+            continue;
+        }
+        if (e->has_target) {                    // the names, into the table not on screen
+            uint8_t *back = e->vram_names[!e->front];
+            const uint8_t *want = e->target_names;
+            while (f->name_i < NESCV_CELLS && back[f->name_i] == want[f->name_i]) f->name_i++;
+            if (f->name_i < NESCV_CELLS) {
+                const int i = f->name_i, k = NESCV_CELLS - i < n ? NESCV_CELLS - i : n;
+                arc_list_run_bytes(l, (uint16_t)(NAMES[!e->front] + i), want + i, k);
+                memcpy(back + i, want + i, (size_t)k);
+                e->stats.name_bytes += (uint32_t)k;
+                f->name_i += k;
+                continue;
+            }
+        }
+        pcm_resend(e, l, n);
+    }
+}
+
+size_t nescv_pcm_list(nescv_t *e, const arc_pcm_t *p, uint8_t *out) {
+    e->now++;
+    if (e->pcm_now != e->now - 1) e->pcm_off = 0;   // (a plain list since: it sent the cell whole)
+    e->pcm_now = e->now;
+    uint8_t blank[3 * 3 + NESCV_EXTRA_MAX];
+    list_t b = {.b = blank, .n = 0, .t = 0, .vblank = true};
+    if (e->vram_r7 < 0) {                    // the first list: the border
+        l_reg(&b, 7, e->backdrop);
+        e->vram_r7 = e->backdrop;
+    }
+    pcm_fill_t f = {.e = e};
+    for (uint16_t i = 0; i < e->extra_n;) {  // the caller's: registers now, video RAM between the samples
+        if (e->extra[i] == 3) {
+            memcpy(b.b + b.n, e->extra + i, 3);
+            b.n += 3;
+            i += 3;
+        } else {
+            const uint16_t k = (uint16_t)(4 + e->extra[i + 3]);
+            memcpy(f.x + f.xn, e->extra + i, k);
+            f.xn = (uint16_t)(f.xn + k);
+            i = (uint16_t)(i + k);
+        }
+    }
+    e->extra_n = 0;
+    e->extra_t = 0;
+    if (target_done(e)) flip(e, &b);
+    if (!e->has_target && e->has_latest) {
+        e->has_latest = false;
+        if (e->latest_index > e->shown_index) {
+            start(e);
+            e->pcm_off = 0;
+        }
+    }
+    uint8_t regs[2 * (3 + NESCV_EXTRA_MAX / 3)];
+    int nr = 0;
+    for (size_t i = 0; i + 2 < b.n; i += 3) {
+        regs[2 * nr] = b.b[i + 2] & 7;
+        regs[2 * nr + 1] = b.b[i + 1];
+        nr++;
+    }
+    const size_t n = arc_pcm_list_regs(out, p, regs, nr, pcm_fill, &f);
+    e->stats.tv_frames++;
+    return n;
+}
+#endif
+
 // ---- the sound -------------------------------------------------------------------
 
 // a 4-bit linear volume as the PSG's attenuation (2 dB steps)
