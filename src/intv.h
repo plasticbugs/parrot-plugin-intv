@@ -42,9 +42,15 @@ typedef struct {
     // The ECS (MAME's intvecs): its ROM's 12K words (the file's three 4K
     // parts, for $2000, $7000 and $E000), or NULL for an Intellivision
     // without it. With the ECS the board is MAME's intvecs, the cart in the
-    // ECS's slot, and the Intellivoice's status reads as ready (it isn't
-    // emulated: its speech is silent).
+    // ECS's slot.
     const uint16_t *ecs;
+    // The Intellivoice: its SP0256-012's 2K ROM, or NULL for none. With it,
+    // $0080-$0081 are its SPB640 (MAME's intvoice, or intvecs's speech),
+    // whatever the game, as a real Intellivoice passes every cart through.
+    // Without it, a game finds no Intellivoice there and talks to nobody,
+    // but for the ECS, whose status port reads as ready (as now: speech
+    // goes nowhere).
+    const uint8_t *voice;
 } intv_cart_t;
 
 // ---- the board ---------------------------------------------------------------------------
@@ -91,6 +97,27 @@ typedef struct {
 } intv_stic_dump_t;
 void intv_stic_dump(intv_stic_dump_t *d);
 uint16_t intv_peek(uint16_t addr);     // a CPU read without its side effects (none here but the GMR)
+
+// ---- the Intellivoice ----------------------------------------------------------------------
+// Its SP0256 makes INTV_VOICE_RATE samples a second (MAME's 3.12 MHz / 336,
+// as its stream has it), made as MAME makes them: up to the CPU's time
+// before each access to $0080-$0081 (lib/sp0256's README), and up to the
+// board's time at intv_voice_take(). Each is MAME's int16 (put_int's, so
+// x / 32768 is MAME's float before the speaker).
+#define INTV_VOICE_RATE 9285
+// The samples made since the last take, up to the board's time now, into
+// out (up to max; any more wait for the next take). Returns how many.
+int intv_voice_take(int16_t *out, int max);
+// samples taken so far (from power on)
+uint64_t intv_voice_taken(void);
+// Runs the board (its timeslices, as intv_frame does) until the voice has
+// made n samples from power on: a span of time, not a frame, for lists
+// that play its samples at their own rate.
+void intv_run_voice(uint64_t n);
+// Writes to $0080-$0081 so far (the game talking to it)
+extern uint32_t intv_voice_writes;
+// The SP0256 is standing by (its SBY line): done talking, nothing waiting
+bool intv_voice_idle(void);
 
 // the hand controller's lines for its parts, as MAME's handctrl.cpp reads them
 uint8_t intv_ctrl_code(uint16_t keypad, uint16_t disc);

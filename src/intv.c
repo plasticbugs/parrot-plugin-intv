@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "sched/sched.h"
+#include "sp0256/sp0256.c"              // lib/sp0256: the Intellivoice's SP0256 (MAME's sp0256.cpp)
 
 #if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
 #define INTV_HOT __attribute__((section(".time_critical.intv")))
@@ -434,6 +435,79 @@ uint8_t intv_ctrl_code(uint16_t keypad, uint16_t disc) {
 // ---- the memory map (intv_mem) -------------------------------------------------------------
 static inline bool stic_open(void) { return intv.bus_copy_mode || !stic.handshake; }
 
+// ---- the Intellivoice (MAME's bus/intv/voice.cpp: an SP0256-012 and its SPB640) -----------
+// MAME brings the SP0256's stream up to the CPU's time before each read and
+// write of $0080-$0081: at time t, every sample whose index is at most
+// floor(t x rate) (none at time 0). LRQ changes only as samples are made,
+// so the CPU sees it change when MAME's does. The samples wait in a ring
+// for intv_voice_take().
+#define VOICE_RING 512                  // (a power of 2: three lists' worth and more)
+static sp0256_t voice;
+static int16_t voice_ring[VOICE_RING];
+static uint64_t voice_made, voice_taken;   // samples made (the stream's next index), and taken
+uint32_t intv_voice_writes;
+
+static __attribute__((noinline)) void voice_update(void) {
+    const sched_time_t now = sched_now();
+    if (now == 0 && sched_epoch() == 0) return;
+    const uint64_t upto = sched_ticks(now, INTV_VOICE_RATE);
+    while (voice_made <= upto) {
+        const uint32_t at = (uint32_t)(voice_made & (VOICE_RING - 1));
+        uint64_t n = upto + 1 - voice_made;
+        if (n > VOICE_RING - at) n = VOICE_RING - at;
+        sp0256_render(&voice, voice_ring + at, (int)n);
+        voice_made += n;
+    }
+}
+
+#ifdef INTV_VOICE_LOG                   // (Mac tests: each access, as test/intv's MAME taps log them)
+#include <stdio.h>
+FILE *intv_voice_log;
+static void vlog(char rw, unsigned a, uint16_t d) {
+    if (!intv_voice_log) return;
+    sched_time_t t = sched_now();
+    uint32_t sec = sched_epoch();
+    while (t >= SCHED_SEC) t -= SCHED_SEC, sec++;
+    fprintf(intv_voice_log, "%u %lld %c %04x %04x\n", (unsigned)sec, (long long)t, rw, a & 1, d);
+}
+#else
+#define vlog(rw, a, d) do { } while (0)
+#endif
+
+static __attribute__((noinline)) uint16_t voice_read(unsigned a) {
+    voice_update();
+    const uint16_t d = sp0256_spb640_r(&voice, a & 1);
+    vlog('R', a, d);
+    return d;
+}
+
+static __attribute__((noinline)) void voice_write(unsigned a, uint16_t d) {
+    vlog('W', a, d);
+    voice_update();
+    sp0256_spb640_w(&voice, a & 1, d);
+    intv_voice_writes++;
+}
+
+int intv_voice_take(int16_t *out, int max) {
+    if (!cart || !cart->voice) return 0;
+    voice_update();
+    if (voice_made - voice_taken > VOICE_RING) voice_taken = voice_made - VOICE_RING;
+    int n = 0;
+    for (; voice_taken < voice_made && n < max; voice_taken++) out[n++] = voice_ring[voice_taken & (VOICE_RING - 1)];
+    return n;
+}
+
+uint64_t intv_voice_taken(void) { return voice_taken; }
+
+void intv_run_voice(uint64_t n) {
+    // sample n - 1 is made at time (n - 1) / rate: run the board's timeslices to there
+    if (n > voice_made) sched_run_to(n - 1, INTV_VOICE_RATE);
+}
+
+bool intv_voice_idle(void) {
+    return voice.sby;                   // (a word can stay in the FIFO after: B-17 Bomber leaves one)
+}
+
 // ---- the ECS (MAME's bus/intv/ecs.cpp, intv_ctrl/ecs_ctrl.cpp) ------------------------------
 // Its AY-3-8914 at $F0-$FF: port A drives the keyboard's columns, port B
 // reads its rows.
@@ -490,6 +564,7 @@ static uint16_t read_io(uint16_t a) {
     switch (a >> 8) {
     case 0x00:
         if (a < 0x40) return stic_open() ? stic_read(a) : a;
+        if ((a & 0xfffe) == 0x80 && cart->voice) return voice_read(a);
         if (cart->ecs) {
             if (a == 0x80) return 0x8000;   // the Intellivoice: ready for more (LRQ)
             if (a >= 0xF0) return 0xff00 | ay2_read(a & 15);
@@ -511,6 +586,7 @@ static void write_io(uint16_t a, uint16_t d) {
     switch (a >> 8) {
     case 0x00:
         if (a < 0x40 && stic_open()) stic_write(a, d);
+        else if ((a & 0xfffe) == 0x80 && cart->voice) voice_write(a, d);
         else if (a >= 0xF0 && cart->ecs) ay2_write(a & 15, (uint8_t)d);
         return;
     case 0x01:
@@ -668,6 +744,11 @@ void intv_power(const uint8_t *exec, const uint8_t *grom_bytes, const intv_cart_
     sched_screen_start(&screen, on_frame, on_vblank);
     tm_complete = sched_timer_alloc(interrupt_complete);
     for (int row = 0; row < BACKTAB_HEIGHT; row++) tm_btb[row] = sched_timer_alloc(btb_fill);
+
+    // the Intellivoice: its device_start and device_reset (no stream update at time 0)
+    sp0256_init(&voice, c->voice);
+    voice_made = voice_taken = 0;
+    intv_voice_writes = 0;
 
     // the reset
     stic_reset();

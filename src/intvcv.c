@@ -17,6 +17,7 @@
 #include <stdbool.h>
 #include <string.h>
 
+#include "arcade/arcdac.h"
 #include "intv.h"
 
 #if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
@@ -53,11 +54,14 @@ const uint8_t intvcv_color[16] = {
 };
 static uint8_t lut[32];                 // a picture byte (colour | 0x10) -> the console's colour
 
-void intvcv_init(bool with_ecs) {
+static void voice_init(bool on);
+
+void intvcv_init(bool with_ecs, bool with_voice) {
     for (int i = 0; i < 32; i++) lut[i] = intvcv_color[i & 15];
     ay2sn_reset(&snd);
     env_seen = env_t = env2_seen = env2_t = 0;
     ecs = with_ecs;
+    voice_init(with_voice);
 }
 
 // ---- the sound -----------------------------------------------------------------------------
@@ -154,3 +158,215 @@ INTVCV_HOT void intvcv_picture(nescv_t *e, uint64_t index) {
     }
     nescv_band_done(e, index, border);
 }
+
+// ---- the Intellivoice: lists with samples ----------------------------------------------------
+// The voice's samples (9,285 a second, MAME's int16) wait in vb. A list
+// with samples plays 100 DAC samples, each the voice's mean over its time
+// (1.5703 of the voice's samples: a box filter, as the cart's samples are
+// the mean of the board's sound over their time), mixed with the
+// AY-3-8914's tones and noise as the console's SN76489 would play them
+// (ay2sn's state: its dividers and attenuations), as squares that are
+// the mean over each sample's time too.
+//
+// The mix is MAME's: the speech at 1.00, each AY-3-8914 output at 0.33,
+// where its full volume swings 0.5 (MAME's normalised table, -0.125 to
+// 0.375). A tone at attenuation 0 swings 1.0 of the DAC's units (64 x
+// 512 / 2.40 of a sample), so the speech is 2.525 times MAME's int16.
+#define VB          2048                // the voice's samples waiting (a power of 2): PRE and up to 4 frames' worth
+#define VB_MASK     (VB - 1)
+#define PRE         402                 // zeros before the speech: the DAC's 256-sample fade-in
+#define HOLD        (INTV_VOICE_RATE * 3 / 4)   // the lists stay with samples 3/4 s after the last sound
+// the voice's samples in a DAC sample's time, << 16: 9,285 x (60,538 / 100) / 3,579,545
+#define STEP_Q16    ((uint64_t)INTV_VOICE_RATE * ARC_PCM_PERIOD_T * 65536u / ARC_PCM_N / ARC_CONSOLE_HZ)
+#define P_Q8        ((uint32_t)ARC_PCM_PERIOD_T * 256u / ARC_PCM_N)    // console clocks a DAC sample, << 8
+#define SPEECH_Q8   646                 // 2.525 << 8
+#define HALF_UNIT   6827                // half the DAC's unit (13,653), a square's swing either side
+
+static int16_t vb[VB];
+static uint64_t vb_in;                  // samples put in vb so far (from PRE: zeros before)
+static uint64_t vb_pos;                 // where the next DAC sample starts in vb, << 16
+static uint64_t last_sound;             // just past vb's last sample that wasn't 0
+static uint64_t board_q16;              // the voice's samples the board has made by now, << 16, while talking
+static arc_dac_t dac;
+static bool voice, talking;
+static int after;                       // plain lists of silence still to make after the samples
+uint64_t intvcv_pictures;
+uint32_t intvcv_talk_lists, intvcv_talk_pictures;
+void (*intvcv_samples_hook)(const int16_t *s, int n);
+
+// the console's SN76489 as squares: each tone's phase in console clocks << 8
+typedef struct {
+    uint32_t ph, period;                // period: a whole cycle (two halves), << 8; 0 off
+    int32_t amp;                        // half its swing, in samples
+} square_t;
+static square_t sq[3];
+static uint32_t nz_ph, nz_period;       // the noise's shift period, << 8 (0: off)
+static int32_t nz_amp;
+static uint16_t lfsr = 0x4000;
+static bool nz_white;
+
+static void voice_init(bool on) {
+    voice = on;
+    talking = false;
+    after = 0;
+    memset(vb, 0, sizeof vb);
+    vb_in = PRE;
+    vb_pos = 0;
+    last_sound = 0;
+    intvcv_pictures = 0;
+    intvcv_talk_lists = intvcv_talk_pictures = 0;
+    if (on) arc_dac_init(&dac);
+}
+
+// the board's samples so far into vb
+static void take(void) {
+    int16_t t[256];
+    int n;
+    do {
+        n = intv_voice_take(t, 256);
+        for (int i = 0; i < n; i++) {
+            if (t[i]) last_sound = vb_in + (uint64_t)i + 1;
+            vb[(vb_in + (uint64_t)i) & VB_MASK] = t[i];
+        }
+        vb_in += (uint64_t)n;
+    } while (n == 256);
+}
+
+// the voice's mean over [a, b) (<< 16)
+static int32_t box(uint64_t a, uint64_t b) {
+    int64_t acc = 0;
+    for (uint64_t p = a; p < b;) {
+        const uint64_t i = p >> 16;
+        uint64_t next = (i + 1) << 16;
+        if (next > b) next = b;
+        acc += (int64_t)vb[i & VB_MASK] * (int64_t)(next - p);
+        p = next;
+    }
+    return (int32_t)(acc / (int64_t)(b - a));
+}
+
+// the console's chip as ay2sn has it now, as squares
+static void squares(void) {
+    for (int c = 0; c < 3; c++) {
+        const uint32_t n = snd.n[c];
+        const bool on = snd.att[c] < 15 && n >= 1 && n <= 1024;
+        const uint32_t period = on ? 32u * n << 8 : 0;
+        if (period != sq[c].period) sq[c].ph = 0, sq[c].period = period;
+        sq[c].amp = on ? (int32_t)(dac.ladder[c][snd.att[c]] * HALF_UNIT) : 0;
+    }
+    const uint8_t r = snd.noise;
+    const bool on = r != 0xFF && snd.att[3] < 15;
+    nz_white = r & 4;
+    uint32_t p = 0;
+    if (on) p = (r & 3) == 3 ? (snd.n[2] >= 1 && snd.n[2] <= 1024 ? 32u * snd.n[2] : 0) : 512u << (r & 3);
+    nz_period = p << 8;
+    if (nz_ph >= nz_period) nz_ph = 0;
+    nz_amp = on && p ? (int32_t)(dac.ladder[0][snd.att[3]] * HALF_UNIT) : 0;
+}
+
+// the integral of a +1 / -1 square (period 2h) from its start: a triangle
+static inline uint32_t tri(uint32_t ph, uint32_t period) {
+    const uint32_t h = period >> 1;
+    return ph < h ? ph : period - ph;
+}
+
+// one DAC sample's worth of the squares and the noise
+static int32_t tones(void) {
+    int32_t out = 0;
+    for (int c = 0; c < 3; c++) {
+        square_t *q = &sq[c];
+        if (!q->period) continue;
+        const uint32_t ph = (q->ph + P_Q8) % q->period;
+        const int32_t d = (int32_t)tri(ph, q->period) - (int32_t)tri(q->ph, q->period);
+        q->ph = ph;
+        if (q->amp) out += (int32_t)((int64_t)q->amp * d / (int32_t)P_Q8);
+    }
+    if (nz_period) {
+        int32_t acc = 0;
+        uint32_t left = P_Q8;
+        for (int k = 0; left && k < 24; k++) {
+            uint32_t seg = nz_period - nz_ph;
+            if (seg > left) seg = left;
+            acc += lfsr & 1 ? (int32_t)seg : -(int32_t)seg;
+            nz_ph += seg;
+            left -= seg;
+            if (nz_ph >= nz_period) {   // a shift: SN76489's 15 bits, white taps 0 and 1
+                nz_ph = 0;
+                const uint16_t fb = nz_white ? (uint16_t)((lfsr ^ (lfsr >> 1)) & 1) : (uint16_t)(lfsr & 1);
+                lfsr = (uint16_t)((lfsr >> 1) | (fb << 14));
+            }
+        }
+        if (left) acc += lfsr & 1 ? (int32_t)left : -(int32_t)left;
+        if (nz_amp) out += (int32_t)((int64_t)nz_amp * acc / (int32_t)P_Q8);
+    }
+    return out;
+}
+
+// a list with samples: the board a list's time on, then its 100 samples
+static size_t talk_list(nescv_t *e, uint8_t *list, bool run) {
+    const uint64_t end = vb_pos + ARC_PCM_N * STEP_Q16;
+    const uint64_t want = (end >> 16) + 1;  // vb's samples the list reads
+    board_q16 += ARC_PCM_N * STEP_Q16;
+    uint64_t target = board_q16 >> 16;      // the board's samples by this list's end
+    if (want > vb_in && intv_voice_taken() + (want - vb_in) > target)
+        target = intv_voice_taken() + (want - vb_in);   // (and at least what the list reads)
+    if (run) {
+        intv_run_voice(target);
+        take();
+    }
+    while (vb_in < want) vb[vb_in++ & VB_MASK] = 0;     // (stopped: silence)
+    uint8_t psg[AY2SN_OUT_MAX];
+    (void)intvcv_sound(psg);                // (the chip's state, for the squares; its bytes aren't sent)
+    squares();
+    int16_t s[ARC_PCM_N];
+    for (int k = 0; k < ARC_PCM_N; k++) {
+        const uint64_t a = vb_pos + (uint64_t)k * STEP_Q16;
+        int32_t v = (box(a, a + STEP_Q16) * SPEECH_Q8 >> 8) + tones();
+        s[k] = (int16_t)(v > 32767 ? 32767 : v < -32767 ? -32767 : v);
+    }
+    vb_pos = end;
+    if (intvcv_samples_hook) intvcv_samples_hook(s, ARC_PCM_N);
+    intvcv_talk_lists++;
+    if (nescv_wants_picture(e)) {
+        intvcv_picture(e, ++intvcv_pictures);
+        intvcv_talk_pictures++;
+    }
+    const size_t n = nescv_pcm_list(e, arc_dac_samples(&dac, s, ARC_PCM_N), list);
+    if (intv_voice_idle() && (vb_pos >> 16) > last_sound + HOLD) {
+        talking = false;                    // back to TV frames: two lists of silence first
+        after = 2;
+    }
+    return n;
+}
+
+size_t intvcv_list(nescv_t *e, uint8_t *list, bool run) {
+    if (talking) return talk_list(e, list, run);
+    if (run) intv_frame();
+    if (voice) {
+        take();
+        // keep PRE samples (zeros, or what's still to play) before the frame's
+        if (!intv_voice_idle() || last_sound > vb_in - PRE) {
+            if (!after) {
+                talking = true;             // from the next list on (vb_pos is PRE zeros back)
+                board_q16 = intv_voice_taken() << 16;
+            }
+        } else {
+            vb_pos = (vb_in - PRE) << 16;
+        }
+    }
+    if (after) {
+        after--;
+        uint8_t psg[16];
+        const size_t n = arc_list_after(list, psg, arc_dac_silence(&dac, psg));
+        if (!after) {                       // the console's tones are the DAC's now: ay2sn writes them all again
+            for (int c = 0; c < 3; c++) snd.n[c] = 0xFFFF;
+            snd.noise = 0xFF;
+        }
+        return n;
+    }
+    if (nescv_wants_picture(e)) intvcv_picture(e, ++intvcv_pictures);
+    uint8_t psg[AY2SN_OUT_MAX];
+    const int npsg = intvcv_sound(psg);
+    return nescv_tv_frame(e, psg, npsg, list);
+}
+

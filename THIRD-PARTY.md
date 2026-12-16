@@ -9,7 +9,7 @@ projects and keep their original licenses:
 | Where | What | License |
 |---|---|---|
 | `src/cp1610.h`, `src/cp1610.inc` | the CP1610, from [MAME](https://github.com/mamedev/mame) 0.288's `src/devices/cpu/cp1610/cp1610.cpp` (Frank Palazzolo), in C | BSD 3-Clause (`LICENSE`) |
-| `src/intv.c`, `src/intv.h` | the Intellivision, from MAME 0.288's `src/mame/mattel/intv.cpp`, `intv_m.cpp` and `stic.cpp` (Nathan Woods, Frank Palazzolo), `src/devices/bus/intv/ecs.cpp`, `src/devices/bus/intv_ctrl/handctrl.cpp` and `ecs_ctrl.cpp` (Fabio Priuli) and the AY-3-8914's registers from `src/devices/sound/ay8910.cpp` (Couriersud), in C | BSD 3-Clause (`LICENSE`) |
+| `src/intv.c`, `src/intv.h` | the Intellivision, from MAME 0.288's `src/mame/mattel/intv.cpp`, `intv_m.cpp` and `stic.cpp` (Nathan Woods, Frank Palazzolo), `src/devices/bus/intv/ecs.cpp` and `voice.cpp`, `src/devices/bus/intv_ctrl/handctrl.cpp` and `ecs_ctrl.cpp` (Fabio Priuli) and the AY-3-8914's registers from `src/devices/sound/ay8910.cpp` (Couriersud), in C | BSD 3-Clause (`LICENSE`) |
 | `src/cart.c` | the games' memory maps, from MAME 0.288's software lists `hash/intv.xml` and `hash/intvecs.xml` | CC0 1.0 |
 | `sdk/firmware/revc/sdk/tinyusb/` | [TinyUSB](https://github.com/hathach/tinyusb) (Ha Thach and contributors), with the cart's fixes, listed in its `VENDORED.md` | MIT (`sdk/firmware/revc/sdk/tinyusb/LICENSE`) |
 | `sdk/firmware/revc/sdk/xinput.c`, `xinput.h` and the Xbox pads' driver in `cvpad.c` | ported from [OGX-Mini](https://github.com/wiredopposite/OGX-Mini)'s wired host drivers (Copyright (c) 2024 wiredOpposite, (c) 2024 OpenStickCommunity, (c) 2021 Jason Skuby, (c) 2020 Ryan Wendland), in C | MIT (in `xinput.c`) |
@@ -23,6 +23,8 @@ projects and keep their original licenses:
 | `lib/mb88/` | the Fujitsu MB88xx MCUs, from MAME 0.288's `src/devices/cpu/mb88xx/mb88xx.cpp` (Ernesto Corvi), in C | BSD 3-Clause (`lib/mb88/LICENSE`) |
 | `lib/namco/` | Namco's 06XX, 51XX, 53XX and 54XX, from MAME 0.288's `src/mame/namco/namco06.cpp`, `namco51.cpp` (Mike Harris, Aaron Giles), `namco53.cpp` and `namco54.cpp` (Aaron Giles), in C; `proof/board.c` from `galaga.cpp` (Nicola Salmoria) | BSD 3-Clause (`lib/namco/LICENSE`) |
 | `lib/er2055/` | the GI ER-2055 EAROM, from MAME 0.288's `src/devices/machine/er2055.cpp` (Aaron Giles), in C | BSD 3-Clause (`lib/er2055/LICENSE`) |
+| `lib/sp0256/` | the GI SP0256 speech chip and the Intellivoice's SPB640 FIFO, from MAME 0.288's `src/devices/sound/sp0256.cpp` (Joseph Zbiciak, Tim Lindner), in C: the Intellivoice in `src/intv.c` | BSD 3-Clause (`lib/sp0256/LICENSE`) |
+| `lib/cp1610/` | the CP1610, from MAME 0.288's `src/devices/cpu/cp1610/cp1610.cpp` (Frank Palazzolo), in C (the plugin has its copy in `src/cp1610.inc`) | BSD 3-Clause (`lib/cp1610/LICENSE`) |
 | `lib/sp0250/` | the SP0250 speech chip, from MAME 0.288's `src/devices/sound/sp0250.cpp` (Olivier Galibert), in C | BSD 3-Clause (`lib/sp0250/LICENSE`) |
 | `lib/ay8910/` | the AY-3-8910 and YM2149, from MAME 0.288's `src/devices/sound/ay8910.cpp` (Couriersud), in C | BSD 3-Clause (`lib/ay8910/LICENSE`) |
 | `lib/wsg/` | Namco's wavetable sound chips (the 3-voice WSG, the 15XX and the CUS30), from MAME 0.288's `src/devices/sound/namco.cpp` (Nicola Salmoria, Aaron Giles), in C | BSD 3-Clause (`lib/wsg/LICENSE`) |

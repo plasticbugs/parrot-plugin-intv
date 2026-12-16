@@ -1,0 +1,21 @@
+# The Intellivision with the Intellivoice against MAME's intvoice driver: the CPU, its RAM and the
+# STIC, each frame at frame_done (tools/mame-compare/README.md).
+system intvoice
+magic INFR
+frames 600
+pixevery 60
+fps 59.92
+screen :screen
+regs "cpu" :maincpu R0:2 R1:2 R2:2 R3:2 R4:2 R5:2 R6:2 R7:2
+# (intvoice's driver has no save items in Lua, as intvecs's: its RAM comes
+# through the bus instead, test/intv/ramtap.lua)
+item "stic" :stic m_stic_registers 0 50 4
+item "gram" :stic m_gram 0 511 1
+# the hand controllers, digital disc (test/intv/digital.cfg): the keypad
+# and side buttons (8000 "1" .. 0080 "9", 0040 clear, 0020 "0", 0010 enter,
+# 0008 top, 0004 lower left, 0002 lower right), the disc's 16 directions
+# (8000 up, then clockwise)
+input lkey :iopt_left_ctrl:handctrl:KEYPAD 0x8000 0x4000 0x2000 0x1000 0x0800 0x0400 0x0200 0x0100 0x0080 0x0040 0x0020 0x0010 0x0008 0x0004 0x0002
+input ldisc :iopt_left_ctrl:handctrl:DISC_DG 0x8000 0x4000 0x2000 0x1000 0x0800 0x0400 0x0200 0x0100 0x0080 0x0040 0x0020 0x0010 0x0008 0x0004 0x0002 0x0001
+input rkey :iopt_right_ctrl:handctrl:KEYPAD 0x8000 0x4000 0x2000 0x1000 0x0800 0x0400 0x0200 0x0100 0x0080 0x0040 0x0020 0x0010 0x0008 0x0004 0x0002
+input rdisc :iopt_right_ctrl:handctrl:DISC_DG 0x8000 0x4000 0x2000 0x1000 0x0800 0x0400 0x0200 0x0100 0x0080 0x0040 0x0020 0x0010 0x0008 0x0004 0x0002 0x0001

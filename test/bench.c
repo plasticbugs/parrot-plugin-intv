@@ -8,14 +8,16 @@
 // repository):
 //
 //   tools/armcount/build.sh /tmp/intv-bench.elf test/bench.c src/cart.c
-//       lib/ay2sn/ay2sn.c sdk/firmware/revc/sdk/swzip.c
-//       --hot src/intv.c src/intvcv.c lib/nescv/nescv.c -- -Isrc -DNESCV_FAST_KEYS
+//       lib/ay2sn/ay2sn.c lib/arcade/arclist.c lib/arcade/arcdac.c sdk/firmware/revc/sdk/swzip.c
+//       --hot src/intv.c src/intvcv.c lib/nescv/nescv.c -- -Isrc -DNESCV_FAST_KEYS -DNESCV_PCM
 //   ~/armcount-venv/bin/python3 tools/armcount/armcount.py /tmp/intv-bench.elf
 //       --load bench_exec=exec.bin --load bench_grom=grom.bin
 //       --load bench_data=GAME.zip --load bench_script=script.txt --lists 3600 --from 2
-//       [--load bench_ecs=ECS.bin]
+//       [--load bench_ecs=ECS.bin] [--load bench_voice=ivoice.bin]
+//       [--print intvcv_talk_lists --print intvcv_talk_pictures]
 //
-// (each one command). With bench_ecs loaded, the board has the ECS. The script is test/intv's (mkcart.py's MAME lines:
+// (each one command). With bench_ecs loaded, the board has the ECS, and
+// with bench_voice the Intellivoice. The script is test/intv's (mkcart.py's MAME lines:
 // "FRAME lkey|ldisc|rkey|rdisc HEX"), so a bench plays what a compare
 // played. test/intv/bench.sh runs it.
 #include <stdint.h>
@@ -31,6 +33,7 @@
 uint8_t bench_exec[0x2000], bench_grom[0x800];
 uint8_t bench_data[0x10000];            // the game: a zip, or the .int itself
 uint8_t bench_ecs[0x6000];              // the ECS's ROM, or all zero for none
+uint8_t bench_voice[0x800];             // the Intellivoice's ROM, or all zero for none
 char bench_script[65536];
 
 static uint16_t pool[0x8000], ecs[0x3000];
@@ -63,6 +66,10 @@ static void inputs_to(unsigned frame) {
     for (int c = 0; c < 2; c++) intv.ctrl[c] = intv_ctrl_code(keypad[c], disc[c]);
 }
 
+// frame n's events at its end, read in frame n + 1 (as MAME applies them)
+static uint32_t frames_done;
+static void on_frame(void) { inputs_to(++frames_done); }
+
 static void bench_start(void) {
     size_t n = sizeof bench_data;
     uint8_t *bytes = (uint8_t *)pool;
@@ -82,18 +89,16 @@ static void bench_start(void) {
         for (int i = 0; i < 0x3000; i++) ecs[i] = (uint16_t)(bench_ecs[2 * i] << 8 | bench_ecs[2 * i + 1]);
         cart.ecs = ecs;
     }
+    if (bench_voice[0] | bench_voice[1]) cart.voice = bench_voice;
     intv_power(bench_exec, bench_grom, &cart);
     nescv_init(&enc);
-    intvcv_init(cart.ecs != NULL);
+    intvcv_init(cart.ecs != NULL, cart.voice != NULL);
+    intv_frame_hook = on_frame;
 }
 
 static void bench_list(void) {
-    inputs_to(intv.frames);             // frame n's events, read in frame n + 1
-    intv_frame();
-    if (nescv_wants_picture(&enc)) intvcv_picture(&enc, ++pictures);
-    uint8_t psg[AY2SN_OUT_MAX];
-    const int npsg = intvcv_sound(psg);
-    list_bytes += (uint32_t)nescv_tv_frame(&enc, psg, npsg, list);
+    list_bytes += (uint32_t)intvcv_list(&enc, list, true);
+    pictures = (uint32_t)intvcv_pictures;
 }
 
 #ifdef BENCH_HOST

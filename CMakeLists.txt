@@ -18,14 +18,18 @@ set(CMAKE_C_COMPILER_LAUNCHER ${CMAKE_COMMAND} -E env SOURCE_DATE_EPOCH=${BUILD_
 set(CMAKE_CXX_COMPILER_LAUNCHER ${CMAKE_COMMAND} -E env SOURCE_DATE_EPOCH=${BUILD_EPOCH})
 
 add_executable(intellivision src/main.c src/intv.c src/intvcv.c src/cart.c)
-# the picture (lib/nescv, LGPL 2.1), the sound (lib/ay2sn) and zip files
+# the picture (lib/nescv, LGPL 2.1), the sound (lib/ay2sn), the Intellivoice's
+# samples through the console's chip (lib/arcade's lists and DAC; the
+# SP0256 itself, lib/sp0256, is in src/intv.c) and zip files
 target_sources(intellivision PRIVATE ${PARROTCART_DIR}/lib/nescv/nescv.c ${PARROTCART_DIR}/lib/ay2sn/ay2sn.c
+               ${PARROTCART_DIR}/lib/arcade/arclist.c ${PARROTCART_DIR}/lib/arcade/arcdac.c
                ${PARROTCART_SDK}/sdk/swzip.c)
 set_source_files_properties(${PARROTCART_DIR}/lib/nescv/nescv.c src/intv.c src/intvcv.c
     PROPERTIES COMPILE_OPTIONS "-O3;-fno-data-sections")
-target_compile_definitions(intellivision PRIVATE NESCV_FAST_KEYS)
-parrotcart_frames(intellivision CONTROLLER2)   # a whole picture every TV frame: the frame kernel,
-                                  # reading the console's controller 2 too (cvf_input2)
+target_compile_definitions(intellivision PRIVATE NESCV_FAST_KEYS NESCV_PCM)
+parrotcart_frames(intellivision CONTROLLER2 BACK_TO_BACK)   # a whole picture every TV frame: the frame
+                                  # kernel, reading the console's controller 2 too (cvf_input2);
+                                  # while the Intellivoice talks, lists back to back
 
 # The features (docs/features.md). Each one links its code, sets up the
 # USB port with only what it needs, and puts its flag in the .CVP's USES:
@@ -42,7 +46,7 @@ cvcart_features(intellivision PADS KEYBOARD CARD)
 # is the release's tag without its v. (NEEDS comes after BY: the release
 # check, scripts/check-release.py, doesn't know NEEDS yet and reads its
 # words as the field's before it.)
-cvcart_plugin(intellivision ID parrotcart.intv NAME "Intellivision" VERSION 0.1.0
+cvcart_plugin(intellivision ID parrotcart.intv NAME "Intellivision" VERSION 0.2.0
               BY "Parrot Cart" NEEDS /BIOS/exec.bin /BIOS/grom.bin
               ICON src/icon.txt README CART-README.md FILE INTV.CVP
               HOME /Intellivision OPENS .int .bin .rom .zip FILE_ICON src/file_icon.txt)

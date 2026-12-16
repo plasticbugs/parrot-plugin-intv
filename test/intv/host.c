@@ -5,10 +5,14 @@
 // with MAME's intv driver (tools/mame-compare, test/intv/intv.desc):
 //
 //   host -exec exec.bin -grom grom.bin -game GAME.int [-ecs ECS.bin]
+//        [-voice ivoice.bin [-speech FILE]] [-ram FILE]
 //        [-frames N] [-script FILE] [-dump FILE] [-pix FILE] [-pixevery N]
 //        [-ppm PREFIX] [-ppmevery N]
 //
-// With -ecs the board has the ECS (MAME's intvecs).
+// With -ecs the board has the ECS (MAME's intvecs), and with -voice the
+// Intellivoice (MAME's intvoice, or intvecs's speech): -speech writes its
+// samples as they're made, raw 16-bit at 9,285 a second, MAME's stream's.
+// -ram writes the RAM each frame as test/intv/ramtap.lua does in MAME.
 //
 // The script's names: lkey, ldisc (the left controller), rkey, rdisc (the
 // right): the keypad's and disc's bits as test/intv/intv.desc gives them;
@@ -51,8 +55,8 @@ static void full_picture(uint32_t *out) {
         }
 }
 
-static FILE *dump, *pix;
-static bool ecs;
+static FILE *dump, *pix, *ram;
+static bool ecs, voice;
 static int pixevery, ppmevery;
 static const char *ppm;
 static uint32_t frame;
@@ -63,7 +67,7 @@ static void hook(void) {
     if (dump) {
         mc_begin(dump, "INFR", frame);
         for (int i = 0; i < 8; i++) mc_u16(dump, cp1610.r[i]);
-        if (!ecs) {                     // (intvecs.desc has no RAM: its driver has no save items in Lua)
+        if (!ecs && !voice) {           // (intvecs.desc and intvoice.desc have no RAM: no save items in Lua)
             mc_bytes(dump, intv.ram8, 256);
             for (int i = 0; i < 352; i++) mc_u16(dump, intv.ram16[i]);
         }
@@ -71,6 +75,12 @@ static void hook(void) {
         intv_stic_dump(&s);
         mc_entries(dump, s.regs, 4, 0x33);
         mc_bytes(dump, s.gram, 512);
+    }
+    if (ram) {                          // test/intv/ramtap.lua's record
+        uint8_t r[240 + 352 * 2];
+        memcpy(r, intv.ram8, 240);
+        for (int i = 0; i < 352; i++) r[240 + 2 * i] = (uint8_t)intv.ram16[i], r[241 + 2 * i] = (uint8_t)(intv.ram16[i] >> 8);
+        fwrite(r, 1, sizeof r, ram);
     }
     // MAME's screen gives, at frame n's frame_done, the picture its update
     // copied at frame n - 1: the STIC's from the interrupt before that. The
@@ -94,13 +104,16 @@ static void hook(void) {
 
 int main(int argc, char **argv) {
     const char *exec_path = NULL, *grom_path = NULL, *game = NULL, *script = NULL, *dump_path = NULL, *pix_path = NULL;
-    const char *ecs_path = NULL;
+    const char *ecs_path = NULL, *voice_path = NULL, *speech_path = NULL, *ram_path = NULL;
     uint32_t frames = 600;
     for (int i = 1; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "-exec")) exec_path = argv[i + 1];
         else if (!strcmp(argv[i], "-grom")) grom_path = argv[i + 1];
         else if (!strcmp(argv[i], "-game")) game = argv[i + 1];
         else if (!strcmp(argv[i], "-ecs")) ecs_path = argv[i + 1];
+        else if (!strcmp(argv[i], "-voice")) voice_path = argv[i + 1];
+        else if (!strcmp(argv[i], "-speech")) speech_path = argv[i + 1];
+        else if (!strcmp(argv[i], "-ram")) ram_path = argv[i + 1];
         else if (!strcmp(argv[i], "-frames")) frames = (uint32_t)atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "-script")) script = argv[i + 1];
         else if (!strcmp(argv[i], "-dump")) dump_path = argv[i + 1];
@@ -152,9 +165,26 @@ int main(int argc, char **argv) {
         ecs = true;
     }
 
+    static uint8_t voice_rom[0x800];
+    FILE *speech = NULL;
+    if (voice_path) {
+        size_t vn;
+        const uint8_t *v = slurp(voice_path, &vn, 0);
+        if (vn != sizeof voice_rom) { fprintf(stderr, "%s: not 2K\n", voice_path); return 1; }
+        memcpy(voice_rom, v, sizeof voice_rom);
+        cart.voice = voice_rom;
+        voice = true;
+        if (speech_path && !(speech = fopen(speech_path, "wb"))) { perror(speech_path); return 1; }
+    }
+
     mc_script_t s;
     if (mc_script_load(script, &s) != 0) { perror(script); return 1; }
     if (dump_path) dump = fopen(dump_path, "wb");
+    if (ram_path && !(ram = fopen(ram_path, "wb"))) { perror(ram_path); return 1; }
+#ifdef INTV_VOICE_LOG
+    extern FILE *intv_voice_log;
+    if (getenv("INTV_VOICE_LOG")) intv_voice_log = fopen(getenv("INTV_VOICE_LOG"), "w");
+#endif
     if (pix_path) pix = fopen(pix_path, "wb");
     if (pix_path) mc_pix_rot(pix_path, 0, 0, 0);
     intv_frame_hook = hook;
@@ -162,6 +192,11 @@ int main(int argc, char **argv) {
     uint16_t key[2] = {0, 0}, disc[2] = {0, 0};     // [0] right, [1] left
     while (frame < frames) {
         intv_frame();
+        if (speech) {                   // the Intellivoice's samples, as MAME's stream makes them
+            int16_t sp[1024];
+            const int k = intv_voice_take(sp, 1024);
+            fwrite(sp, 2, (size_t)k, speech);
+        }
         for (int i = 0; i < s.n; i++)
             if (s.ev[i].frame == frame) {
                 const char *nm = s.ev[i].name;
@@ -174,6 +209,8 @@ int main(int argc, char **argv) {
             }
         for (int c = 0; c < 2; c++) intv.ctrl[c] = intv_ctrl_code(key[c], disc[c]);
     }
+    if (speech) fclose(speech);
+    if (ram) fclose(ram);
     if (dump) fclose(dump);
     if (pix) fclose(pix);
     return 0;

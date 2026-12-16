@@ -293,12 +293,16 @@ b2b_fails() {
 # pattern that starts with ! must not show ('!psg.* F0').
 # card() puts files of yours on a card image too, FILE=/PATH:
 #   card "MS-DOS FAT32:MBRSPUD:fat32" "$out/game.rom=/GAMES/GAME.ROM"
-# The plugin's Mac build takes lib/nescv and lib/ay2sn, as CMakeLists.txt
-# does. With no BIOS or game in the repository, these runs check what it
-# says without them. INTV_BIOS (a folder with exec.bin, grom.bin and
-# ECS.bin) and INTV_GAME (a game file) add a run of a game, and
-# INTV_ECS_GAME a run of an ECS game.
-intv_build="--src ../lib/nescv/nescv.c --src ../lib/ay2sn/ay2sn.c --define NESCV_FAST_KEYS"
+# The plugin's Mac build takes lib/nescv, lib/ay2sn and lib/arcade's lists
+# and DAC, as CMakeLists.txt does. With no BIOS or game in the repository,
+# these runs check what it says without them. INTV_BIOS (a folder with
+# exec.bin, grom.bin, ECS.bin and IVOICE.BIN) and INTV_GAME (a game file)
+# add a run of a game, INTV_ECS_GAME a run of an ECS game, INTV_VOICE_GAME
+# a run of a game that talks (B-17 Bomber talks from its start) with the
+# Intellivoice, and INTV_BIOS alone a run of ECS BASIC (the ECS's ROM
+# opened as the game, typed into on the USB keyboard).
+intv_build="--src ../lib/nescv/nescv.c --src ../lib/ay2sn/ay2sn.c --src ../lib/arcade/arclist.c --src ../lib/arcade/arcdac.c"
+intv_build="$intv_build --define NESCV_FAST_KEYS --define NESCV_PCM"
 if wanted intv; then
     # shellcheck disable=SC2086
     PC_END=2000 run intv "$kit/src" $intv_build 'note "Intellivision: no game"' 'back to the menu'
@@ -345,6 +349,33 @@ if wanted intv-ecs; then
         PC_CARD=$out/card-fat32.cdr PC_OPEN="/Intellivision/game.${INTV_ECS_GAME##*.}" PC_END=20000 \
             PC_SCRIPT="6000:key=# 6200:key= 8000:joy=fire 8200:joy= 10000:typems=80 10000:type=ABC\r 12000:key=1 12200:key=" \
             run intv-ecs "$kit/src" $intv_build 'note "INTV 60/s 0L' 'back to the menu'
+    fi
+fi
+if wanted intv-voice; then
+    if [ -z "$INTV_BIOS" ] || [ -z "$INTV_VOICE_GAME" ]; then
+        echo "intv-voice (left out: no INTV_BIOS or INTV_VOICE_GAME)"
+    else
+        # (the names in another case than the plugin's: the card's lookup takes any)
+        card "MS-DOS FAT32:MBRSPUD:fat32" "$INTV_BIOS/exec.bin=/BIOS/EXEC.BIN" "$INTV_BIOS/grom.bin=/BIOS/grom.bin" \
+            "$INTV_BIOS/IVOICE.BIN=/BIOS/IVOICE.BIN" "$INTV_VOICE_GAME=/Intellivision/game.${INTV_VOICE_GAME##*.}"
+        # shellcheck disable=SC2086
+        PC_CARD=$out/card-fat32.cdr PC_OPEN="/Intellivision/game.${INTV_VOICE_GAME##*.}" PC_END=12000 \
+            PC_SCRIPT="3000:snap=talking 9000:key=1 9200:key=" \
+            run intv-voice "$kit/src" $intv_build 'note "INTV [0-9]+/s 0L' '[0-9]+ lists back to back.* 0 run again' 'back to the menu'
+    fi
+fi
+if wanted intv-basic; then
+    if [ -z "$INTV_BIOS" ]; then
+        echo "intv-basic (left out: no INTV_BIOS)"
+    else
+        card "MS-DOS FAT32:MBRSPUD:fat32" "$INTV_BIOS/exec.bin=/BIOS/exec.bin" "$INTV_BIOS/grom.bin=/BIOS/grom.bin" \
+            "$INTV_BIOS/ECS.bin=/BIOS/ecs.BIN" "$INTV_BIOS/ECS.bin=/Intellivision/ECS.int"
+        # any key past the title, 1 and # for BASIC, then PRINT 7 on the USB keyboard (lower case:
+        # type= holds Shift for capitals, and the ECS's letters are capitals already)
+        # shellcheck disable=SC2086
+        PC_CARD=$out/card-fat32.cdr PC_OPEN="/Intellivision/ECS.int" PC_END=30000 \
+            PC_SCRIPT="6000:key=1 6100:key= 11000:key=1 11100:key= 12500:key=# 12600:key= 20000:typems=80 20000:type=print\s7\r 24000:snap=basic" \
+            run intv-basic "$kit/src" $intv_build 'note "INTV 60/s 0L' 'back to the menu'
     fi
 fi
 # ---- the examples ----

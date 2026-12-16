@@ -7,7 +7,8 @@
 // core 1 runs the frame kernel (the SDK's), core 0 this loop: each TV frame
 // the Intellivision (intv.c, MAME's intv driver in C) runs a frame, and its
 // STIC picture and AY-3-8914 go to the console's TMS9918 and SN76489
-// (intvcv.c).
+// (intvcv.c). With the Intellivoice's ROM on the card, the board has the
+// Intellivoice, and while it talks the lists play its samples (intvcv.h).
 #include <stdio.h>
 #include <string.h>
 
@@ -38,6 +39,7 @@
 #define POOL_WORDS 0x9000
 static uint16_t pool[POOL_WORDS];
 static uint8_t grom[0x800];
+static uint8_t voice_rom[0x800];        // the Intellivoice's SP0256-012
 static intv_cart_t cart;
 static cart_info_t info;
 static nescv_t enc;
@@ -81,7 +83,6 @@ static bool pending;                    // a list made, not taken yet
 static uint32_t seen;
 static size_t len;
 static uint32_t published, late_base, worst_us, slow_us;
-static uint64_t pictures;
 
 static void serve(void) {
     cvf_task(time_us_32());
@@ -181,6 +182,27 @@ static bool load_ecs(uint8_t *e) {
     return true;
 }
 
+#define ECS_CRC 0xea790a06u
+
+// The Intellivoice's ROM (2K): ivoice.bin, or MAME's sp0256-012.bin. Without
+// it the board has no Intellivoice, and games that talk play silent.
+static bool load_voice(void) {
+    return load_bios(-1, "ivoice.bin", voice_rom, sizeof voice_rom, 0x0de7579d, 0x0de7579d) ||
+           load_bios(-1, "sp0256-012.bin", voice_rom, sizeof voice_rom, 0x0de7579d, 0x0de7579d);
+}
+
+// The ECS with no game in its slot, as MAME's intvecs starts with no cart:
+// its title, then its menu (BASIC, the cartridge, music). bytes: the ECS's
+// ROM (24K, high byte first) at the pool's start, made words in place.
+static void ecs_alone(void) {
+    memset(&cart, 0, sizeof cart);
+    for (size_t i = 0; i < 0x3000; i++) {
+        const uint8_t *e = (const uint8_t *)pool + 2 * i;
+        pool[i] = (uint16_t)(e[0] << 8 | e[1]);
+    }
+    cart.ecs = pool;
+}
+
 static bool ends(const char *s, const char *ext) {
     const size_t n = strlen(s), m = strlen(ext);
     if (n < m) return false;
@@ -192,25 +214,32 @@ static bool ends(const char *s, const char *ext) {
     return true;
 }
 
-// The game the menu opened us with, into the pool and the cart
+// The game the menu opened us with, into the pool and the cart (with no
+// game, or the ECS's own ROM opened, the ECS alone)
 static void load_game(void) {
     const cvl_t *b = cvf_launch();
-    if (!b || !b->path[0]) {
-        say(10, "PICK A GAME IN");
-        say(11, HOME);
-        stop("Intellivision: no game");
-    }
-    const char *slash = strrchr(b->path, '/');
-    const char *name = slash ? slash + 1 : b->path;
+    const bool file = b && b->path[0];
     fs_file_t f;
-    if (cvsd_open_launched(&fs, b, false, &f) != FS_OK) {
-        say(10, "THE CARD DIDN'T START");
-        stop("Intellivision: card error");
+    if (file) {
+        if (cvsd_open_launched(&fs, b, false, &f) != FS_OK) {
+            say(10, "THE CARD DIDN'T START");
+            stop("Intellivision: card error");
+        }
+    } else if (!cvsd_card_in() || !cvsd_init() || fs_mount(&fs, cvsd_read) != FS_OK) {
+        goto no_game;
     }
     // the BIOS first: the menu's needs
     const bool exec_ok = load_bios(0, "exec.bin", scratch + EXEC_AT, 0x2000, 0xcbce86f7, 0xea552a22);
     const bool grom_ok = load_bios(1, "grom.bin", grom, sizeof grom, 0x683a4158, 0x683a4158) ||
                          load_bios(-1, "ro-3-9503-003.u21", grom, sizeof grom, 0x683a4158, 0x683a4158);
+    if (!file) {
+        // no game: the ECS alone, when the card has its ROM
+        if (exec_ok && grom_ok && load_ecs((uint8_t *)pool)) {
+            ecs_alone();
+            return;
+        }
+        goto no_game;
+    }
     if (!exec_ok || !grom_ok) {
         say(8, "IT NEEDS THE INTELLIVISION'S");
         say(9, "EXEC AND GROM IN /BIOS:");
@@ -218,6 +247,8 @@ static void load_game(void) {
         say(12, grom_ok ? "" : "/BIOS/GROM.BIN (2K)");
         stop(exec_ok ? "Intellivision: no grom.bin" : "Intellivision: no exec.bin");
     }
+    const char *slash = strrchr(b->path, '/');
+    const char *name = slash ? slash + 1 : b->path;
     uint8_t *bytes = (uint8_t *)pool;
     size_t n;
     bool rom = ends(name, ".rom");
@@ -260,6 +291,10 @@ static void load_game(void) {
         return;
     case CART_TOO_BIG: goto too_big;
     case CART_BIOS:
+        if (info.crc == ECS_CRC && n == 0x6000) {   // the ECS's ROM: the ECS alone, as with no game
+            ecs_alone();
+            return;
+        }
         say(10, "THAT'S A BIOS FILE,");
         say(11, "NOT A GAME");
         stop("Intellivision: a BIOS file");
@@ -274,6 +309,10 @@ unreadable:
 bad:
     say(10, "IT ISN'T AN INTELLIVISION GAME");
     stop("Intellivision: not a game");
+no_game:
+    say(10, "PICK A GAME IN");
+    say(11, HOME);
+    stop("Intellivision: no game");
 }
 
 // ---- the controllers -----------------------------------------------------------------------
@@ -392,32 +431,109 @@ static void note(uint32_t pics) {
 // tools/mame-compare's dump has it, for a compare of the plugin, its
 // controls and all, with MAME. INTV_DUMP names the file; INTV_STOP=N stops
 // the Intellivision after frame N, so the console's picture settles on it.
+// INTV_RAM: the RAM a frame as test/intv/ramtap.lua has it (and
+// INTV_NO_RAM_ITEMS leaves it out of the dump, as intvoice.desc and
+// intvecs.desc do). INTV_INPUTS:
+// MAME's input script (lkey, ldisc, rkey, rdisc, kb0-kb6) applied at each
+// Intellivision frame's end, as MAME applies it, instead of the console's
+// controls: while the Intellivoice talks the Intellivision runs by the
+// lists' time, not the TV's, so the console's controls can't be timed to
+// its frames. INTV_SAMPLES: each list's samples as they go to the DAC
+// (int16), and 99 zeros for a list without (98.7: a TV frame's time).
 #include <stdlib.h>
 #include "mame_compare.h"
-static FILE *dump_file;
+static FILE *dump_file, *ram_file, *samples_file;
 static uint32_t stop_at, dumped;
-static void dump_hook(void) {
-    mc_begin(dump_file, "INFR", ++dumped);
-    for (int i = 0; i < 8; i++) mc_u16(dump_file, cp1610.r[i]);
-    mc_bytes(dump_file, intv.ram8, 256);
-    for (int i = 0; i < 352; i++) mc_u16(dump_file, intv.ram16[i]);
-    intv_stic_dump_t d;
-    intv_stic_dump(&d);
-    mc_entries(dump_file, d.regs, 4, 0x33);
-    mc_bytes(dump_file, d.gram, 512);
-    fflush(dump_file);
+static char *inputs;
+static const char *inputs_at;
+static bool no_ram_items;
+static uint16_t in_keypad[2], in_disc[2];
+
+static void apply_inputs(uint32_t frame) {
+    while (inputs_at && *inputs_at) {
+        char *e;
+        const unsigned long f = strtoul(inputs_at, &e, 10);
+        if (e == inputs_at || f > frame) break;
+        while (*e == ' ') e++;
+        char name[8] = {0};
+        for (int i = 0; i < 7 && *e && *e != ' '; i++) name[i] = *e++;
+        const uint16_t v = (uint16_t)strtoul(e, &e, 16);
+        const int c = name[0] == 'l' ? 1 : 0;   // intv.ctrl[1] is the left controller
+        if (!strncmp(name, "kb", 2) && name[2] >= '0' && name[2] <= '6') intv.keys[name[2] - '0'] = (uint8_t)~v;
+        else if (!strcmp(name + 1, "key")) in_keypad[c] = v;
+        else if (!strcmp(name + 1, "disc")) in_disc[c] = v;
+        inputs_at = strchr(e, '\n') ? strchr(e, '\n') + 1 : e + strlen(e);
+    }
+    for (int c = 0; c < 2; c++) intv.ctrl[c] = intv_ctrl_code(in_keypad[c], in_disc[c]);
 }
+
+static void dump_hook(void) {
+    ++dumped;
+    if (dump_file) {
+        mc_begin(dump_file, "INFR", dumped);
+        for (int i = 0; i < 8; i++) mc_u16(dump_file, cp1610.r[i]);
+        if (!no_ram_items) {            // (intvoice.desc and intvecs.desc have none: INTV_RAM instead)
+            mc_bytes(dump_file, intv.ram8, 256);
+            for (int i = 0; i < 352; i++) mc_u16(dump_file, intv.ram16[i]);
+        }
+        intv_stic_dump_t d;
+        intv_stic_dump(&d);
+        mc_entries(dump_file, d.regs, 4, 0x33);
+        mc_bytes(dump_file, d.gram, 512);
+        fflush(dump_file);
+    }
+    if (ram_file) {
+        uint8_t r[240 + 352 * 2];
+        memcpy(r, intv.ram8, 240);
+        for (int i = 0; i < 352; i++) r[240 + 2 * i] = (uint8_t)intv.ram16[i], r[241 + 2 * i] = (uint8_t)(intv.ram16[i] >> 8);
+        fwrite(r, 1, sizeof r, ram_file);
+    }
+    if (inputs) apply_inputs(dumped);
+}
+
+static void samples_hook(const int16_t *x, int n) { fwrite(x, 2, (size_t)n, samples_file); }
+
 static void dump_start(void) {
-    const char *path = getenv("INTV_DUMP"), *stop = getenv("INTV_STOP");
-    if (path && (dump_file = fopen(path, "wb")) != NULL) intv_frame_hook = dump_hook;
+    const char *path = getenv("INTV_DUMP"), *stop = getenv("INTV_STOP"), *ram = getenv("INTV_RAM");
+    const char *in = getenv("INTV_INPUTS"), *smp = getenv("INTV_SAMPLES");
+    if (path) dump_file = fopen(path, "wb");
+    no_ram_items = getenv("INTV_NO_RAM_ITEMS") != NULL;
+    if (ram) ram_file = fopen(ram, "wb");
+    if (in) {
+        FILE *f = fopen(in, "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            const long n = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            inputs = calloc(1, (size_t)n + 1);
+            if (fread(inputs, 1, (size_t)n, f) != (size_t)n) inputs[0] = 0;
+            fclose(f);
+            inputs_at = inputs;
+            apply_inputs(0);
+        }
+    }
+    if (smp && (samples_file = fopen(smp, "wb")) != NULL) intvcv_samples_hook = samples_hook;
+    intv_frame_hook = dump_hook;
     stop_at = stop ? (uint32_t)atoi(stop) : 0;
     fprintf(stderr, "intv: starts at TV frame %u\n", (unsigned)cvf_frames());
 }
+// (a list without samples: a TV frame's worth of silence in INTV_SAMPLES)
+static void samples_gap(uint32_t lists_before) {
+    if (samples_file && intvcv_talk_lists == lists_before) {
+        static const int16_t z[99];
+        fwrite(z, 2, 99, samples_file);
+    }
+    if (samples_file) fflush(samples_file);
+}
 #define DUMP_START() dump_start()
 #define STOPPED() (stop_at && intv.frames >= stop_at)
+#define CONTROLLERS() do { if (!inputs) controllers(); } while (0)
+#define SAMPLES_GAP(n) samples_gap(n)
 #else
 #define DUMP_START() do { } while (0)
 #define STOPPED() false
+#define CONTROLLERS() controllers()
+#define SAMPLES_GAP(n) do { } while (0)
 #endif
 
 int main(void) {
@@ -428,7 +544,8 @@ int main(void) {
     cvusb_start();
 
     load_game();
-    intvcv_init(cart.ecs != NULL);
+    if (load_voice()) cart.voice = voice_rom;
+    intvcv_init(cart.ecs != NULL, cart.voice != NULL);
     intv_power(scratch + EXEC_AT, grom, &cart);
     nescv_init(&enc);
     late_base = cvf_frames();
@@ -440,12 +557,11 @@ int main(void) {
         if (pending || cvf_frames() == seen) continue;
         seen = cvf_frames();
         const uint32_t t0 = time_us_32();
-        controllers();
-        if (!STOPPED()) intv_frame();
-        if (nescv_wants_picture(&enc)) intvcv_picture(&enc, ++pictures);
-        uint8_t psg[AY2SN_OUT_MAX];
-        const int npsg = intvcv_sound(psg);
-        len = nescv_tv_frame(&enc, psg, npsg, list);
+        CONTROLLERS();
+        const uint32_t talked = intvcv_talk_lists;
+        len = intvcv_list(&enc, list, !STOPPED());
+        SAMPLES_GAP(talked);
+        (void)talked;
         pending = true;
         const uint32_t us = time_us_32() - t0;
         if (us > worst_us) worst_us = us;
@@ -453,8 +569,8 @@ int main(void) {
             last_note = seen;
             slow_us = worst_us;
             worst_us = 0;
-            note((uint32_t)(pictures - last_pictures + 1) / 2);
-            last_pictures = (uint32_t)pictures;
+            note((uint32_t)(intvcv_pictures - last_pictures + 1) / 2);
+            last_pictures = (uint32_t)intvcv_pictures;
         }
     }
 }
