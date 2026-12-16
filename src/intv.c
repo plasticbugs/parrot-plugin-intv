@@ -1,0 +1,615 @@
+// license:BSD-3-Clause
+// copyright-holders:Nathan Woods, Frank Palazzolo
+//
+// intv.c -- the Intellivision board (intv.h): MAME 0.288's intv driver
+// (intv.cpp, intv_m.cpp), its STIC (stic.cpp), the AY-3-8914's registers
+// (ay8910.cpp's ay8914 part) and hand controllers (bus/intv_ctrl), in C.
+// The STIC's drawing, collisions and register masks are MAME's, line for
+// line where it matters; the comments say where this differs in form.
+#include "intv.h"
+
+#include <string.h>
+
+#include "sched/sched.h"
+
+#if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
+#define INTV_HOT __attribute__((section(".time_critical.intv")))
+#else
+#define INTV_HOT
+#endif
+
+intv_t intv;
+intv_picture_t intv_pic;
+void (*intv_frame_hook)(void);
+
+static uint16_t exec_rom[0x1000];       // $1000-$1FFF
+static const uint8_t *grom;             // $3000-$37FF, 2K bytes
+static const intv_cart_t *cart;
+static uint16_t ffff_page[256];         // an empty cart page reads 0xFFFF
+static const uint16_t zero_page[256];   // unmapped: 0 (MAME's unmap value)
+static const uint16_t *rd[256];         // reads: the page's words, or NULL for a handler
+
+// ---- the STIC (stic.cpp) -------------------------------------------------------------------
+enum { MOBS = 8, CARD_WIDTH = 8, CARD_HEIGHT = 8, X_SCALE = 1, Y_SCALE = 2 };
+enum { OVERSCAN_LEFT_WIDTH = 13, OVERSCAN_RIGHT_WIDTH = 17, OVERSCAN_TOP_HEIGHT = 12, OVERSCAN_BOTTOM_HEIGHT = 12 };
+enum { CYCLES_PER_SCANLINE = 57, ROW_BUSRQ = 110, FRAME_BUSRQ = 42, VBLANK_END = 3790, FIRST_FETCH = 3933 };
+enum { BACKTAB_WIDTH = 20, BACKTAB_HEIGHT = 12, STIC_REGISTERS = 0x33, CSRS = 4 };
+#define STIC_MXR 0x0000
+#define STIC_MXR_XSIZE 0x0400
+#define STIC_MXR_VIS 0x0200
+#define STIC_MXR_COL 0x0100
+#define STIC_MXR_X 0x00FF
+#define STIC_MYR 0x0008
+#define STIC_MYR_YFLIP 0x0800
+#define STIC_MYR_XFLIP 0x0400
+#define STIC_MYR_YSIZE 0x0200
+#define STIC_MYR_YFULL 0x0100
+#define STIC_MYR_YRES 0x0080
+#define STIC_MYR_Y 0x007F
+#define STIC_MAR 0x0010
+#define STIC_MAR_PRI 0x2000
+#define STIC_MAR_FG3 0x1000
+#define STIC_MAR_SEL 0x0800
+#define STIC_MAR_C 0x07F8
+#define STIC_MAR_FG20 0x0007
+#define STIC_MCR 0x0018
+#define STIC_MCR_BRDR 0x0200
+#define STIC_MCR_BKGD 0x0100
+#define STIC_DER 0x0020
+#define STIC_GMR 0x0021
+#define STIC_CSR 0x0028
+#define STIC_CSR_BG 0x000F
+#define STIC_BCR 0x002C
+#define STIC_BCR_BC 0x000F
+#define STIC_HDR 0x0030
+#define STIC_HDR_DEL 0x0007
+#define STIC_VDR 0x0031
+#define STIC_VDR_DEL 0x0007
+#define STIC_CBR 0x0032
+#define STIC_CBR_ROW 0x0002
+#define STIC_CBR_COL 0x0001
+#define STIC_FBM_BG2 0x2000
+#define STIC_FBM_BG310 0x1600
+#define STIC_FBM_SEL 0x0800
+#define STIC_FBM_C 0x01F8
+#define STIC_FBM_FG 0x0007
+#define STIC_CSTM_ADV 0x2000
+#define STIC_CSTM_FG3 0x1000
+#define STIC_CSTM_SEL 0x0800
+#define STIC_CSTM_C50 0x01F8
+#define STIC_CSTM_FG20 0x0007
+#define STIC_CSTM_C 0x07F8
+#define STIC_CSQM_D2 0x2000
+#define STIC_CSQM_D10 0x0600
+#define STIC_CSQM_C 0x01C0
+#define STIC_CSQM_B 0x0038
+#define STIC_CSQM_A 0x0007
+#define FOREGROUND_BIT 0x0010
+
+typedef struct {
+    int visible, xpos, ypos, coll, collision, doublex, doubley, quady, xflip, yflip;
+    int behind_foreground, grom, card, color, doubleyres;
+} sprite_t;
+
+static struct {
+    int regs[STIC_REGISTERS];
+    uint8_t gram[512];
+    int color_stack_mode, handshake, border_color, col_delay, row_delay, left_edge_inhibit, top_edge_inhibit;
+    uint16_t backtab[BACKTAB_HEIGHT][BACKTAB_WIDTH];
+    sprite_t sprite[MOBS];
+    // m_sprite_buffers[i][x][y] as bits: rows[i][y] bit x (x 0-15, y 0-127)
+    uint16_t rows[MOBS][128];
+} stic;
+
+// MAME's bitmap is 189 x 240; the board keeps x 13-172, lines 24-215.
+// Only the background's cards can land outside it (they're under the
+// borders there), and those writes are dropped.
+static inline void set_px(int x, int y, int color) {
+    x -= INTV_X0;
+    y -= INTV_Y0;
+    if ((unsigned)x < INTV_W && (unsigned)y < INTV_H) intv_pic.px[y][x] = (uint8_t)color;
+}
+static inline int get_px(int x, int y) { return intv_pic.px[y - INTV_Y0][x - INTV_X0]; }
+
+static void stic_reset(void) {
+    memset(stic.sprite, 0, sizeof stic.sprite);
+    memset(stic.rows, 0, sizeof stic.rows);
+    memset(stic.regs, 0, sizeof stic.regs);
+    for (int i = 0; i < 64; i++) stic.gram[i] = 0;      // (MAME clears only the first 64 bytes)
+    stic.color_stack_mode = 0;
+    stic.handshake = 0;
+    stic.border_color = 0;
+    stic.col_delay = stic.row_delay = 0;
+    stic.left_edge_inhibit = stic.top_edge_inhibit = 0;
+}
+
+static bool sprites_collide(int n1, int n2) {
+    int16_t x0, y0, w0, h0, x1, y1, w1, h1, x2, y2, w2, h2;
+    const sprite_t *s1 = &stic.sprite[n1], *s2 = &stic.sprite[n2];
+    x0 = OVERSCAN_LEFT_WIDTH + stic.col_delay - CARD_WIDTH;
+    y0 = OVERSCAN_TOP_HEIGHT + stic.row_delay - CARD_HEIGHT;
+    x1 = (s1->xpos + x0) * X_SCALE;
+    y1 = (s1->ypos + y0) * Y_SCALE;
+    x2 = (s2->xpos + x0) * X_SCALE;
+    y2 = (s2->ypos + y0) * Y_SCALE;
+    w1 = (s1->doublex ? 2 : 1) * CARD_WIDTH;
+    w2 = (s2->doublex ? 2 : 1) * CARD_WIDTH;
+    h1 = (s1->quady ? 4 : 1) * (s1->doubley ? 2 : 1) * (s1->doubleyres ? 2 : 1) * CARD_HEIGHT;
+    h2 = (s2->quady ? 4 : 1) * (s2->doubley ? 2 : 1) * (s2->doubleyres ? 2 : 1) * CARD_HEIGHT;
+    if ((x1 >= x2 + w2) || (y1 >= y2 + h2) || (x2 >= x1 + w1) || (y2 >= y1 + h1)) return false;
+    x0 = x1 > x2 ? x1 : x2;
+    y0 = y1 > y2 ? y1 : y2;
+    w0 = (x1 + w1 < x2 + w2 ? x1 + w1 : x2 + w2) - x0;
+    h0 = (y1 + h1 < y2 + h2 ? y1 + h1 : y2 + h2) - y0;
+    x1 = x0 - x1;
+    y1 = y0 - y1;
+    x2 = x0 - x2;
+    y2 = y0 - y2;
+    const uint32_t wmask = (1u << w0) - 1;
+    for (int y = 0; y < h0; y++)
+        if (((uint32_t)stic.rows[n1][y + y1] >> x1) & ((uint32_t)stic.rows[n2][y + y2] >> x2) & wmask) return true;
+    return false;
+}
+
+static void determine_sprite_collisions(void) {
+    for (int i = 0; i < MOBS - 1; i++) {
+        sprite_t *s1 = &stic.sprite[i];
+        if (s1->xpos == 0 || !s1->coll) continue;
+        for (int j = i + 1; j < MOBS; j++) {
+            sprite_t *s2 = &stic.sprite[j];
+            if (s2->xpos == 0 || !s2->coll) continue;
+            if (sprites_collide(i, j)) {
+                s1->collision |= (1 << j);
+                s2->collision |= (1 << i);
+            }
+        }
+    }
+}
+
+static void render_sprites(void) {
+    for (int i = 0; i < MOBS; i++) {
+        const sprite_t *s = &stic.sprite[i];
+        const int32_t card_loc = s->grom ? s->card * CARD_HEIGHT : (s->card & 0x003F) * CARD_HEIGHT;
+        const int32_t pixel_size = (s->quady ? 4 : 1) * (s->doubley ? 2 : 1);
+        const int32_t height = pixel_size * (s->doubleyres ? 2 : 1) * CARD_HEIGHT;
+        const int width = CARD_WIDTH * (1 + s->doublex);
+        for (int j = 0; j < height; j++) {
+            const int32_t loc = card_loc + j / pixel_size;
+            int32_t data;
+            if (s->grom)
+                data = grom[loc & 0x7FF];   // (MAME reads past the GROM for card 255's second half)
+            else if (loc < 0x200)
+                data = stic.gram[loc];
+            else
+                data = 0xFFFF;
+            const int next_y = s->yflip ? (height - j - 1) : j;
+            // the row's bits: k-th pixel from the left is bit (7 - k / (1 + doublex)) of data;
+            // with xflip it goes to x = width - 1 - k
+            uint16_t row = 0;
+            for (int k = 0; k < width; k++) {
+                const int x = s->xflip ? width - 1 - k : k;
+                if (data & (1 << ((CARD_WIDTH - 1) - k / (1 + s->doublex)))) row |= (uint16_t)(1u << x);
+            }
+            // MAME keeps the buffer's other columns as they were; only x < width is ever read
+            stic.rows[i][next_y] = (uint16_t)((stic.rows[i][next_y] & ~((1u << width) - 1)) | row);
+        }
+    }
+}
+
+static INTV_HOT void render_line(uint8_t bits, int x, int y, int fg, int bg) {
+    for (int i = 0; i < CARD_WIDTH; i++) {
+        const int c = bits & (1 << ((CARD_WIDTH - 1) - i)) ? fg : bg;
+        set_px(x + i, y, c);
+        set_px(x + i, y + 1, c);
+    }
+}
+
+// a box (intv_plot_box), clipped to the kept part
+static void plot_box(int x, int y, int w, int h, int color) {
+    for (int yy = y; yy < y + h; yy++)
+        for (int xx = x; xx < x + w; xx++) set_px(xx, yy, color);
+}
+
+// MAME stores SET_COLOR(c) (2c + 1) and reads back GET_COLOR: c, whatever
+// its size. The board keeps c's low 5 bits: the colour and the foreground bit.
+static inline int pen(int c) { return c & 0x1F; }
+
+static INTV_HOT void render_color_stack_mode(void) {
+    uint8_t cs = 0;
+    int ny = (OVERSCAN_TOP_HEIGHT + stic.row_delay) * Y_SCALE;
+    for (int h = 0; h < BACKTAB_HEIGHT; h++, ny += CARD_HEIGHT * Y_SCALE) {
+        int nx = (OVERSCAN_LEFT_WIDTH + stic.col_delay) * X_SCALE;
+        for (int w = 0; w < BACKTAB_WIDTH; w++, nx += CARD_WIDTH * X_SCALE) {
+            const uint16_t card = stic.backtab[h][w];
+            if ((card & (STIC_CSTM_FG3 | STIC_CSTM_SEL)) == STIC_CSTM_FG3) {
+                const int cs_color = stic.regs[STIC_CSR + cs];
+                const int c0 = card & STIC_CSQM_A;
+                const int c1 = (card & STIC_CSQM_B) >> 3;
+                const int c2 = (card & STIC_CSQM_C) >> 6;
+                const int c3 = ((card & STIC_CSQM_D2) >> 11) | ((card & STIC_CSQM_D10) >> 9);
+                plot_box(nx, ny, 4, 8, pen(c0 == 7 ? cs_color : (c0 | FOREGROUND_BIT)));
+                plot_box(nx + 4, ny, 4, 8, pen(c1 == 7 ? cs_color : (c1 | FOREGROUND_BIT)));
+                plot_box(nx, ny + 8, 4, 8, pen(c2 == 7 ? cs_color : (c2 | FOREGROUND_BIT)));
+                plot_box(nx + 4, ny + 8, 4, 8, pen(c3 == 7 ? cs_color : (c3 | FOREGROUND_BIT)));
+            } else {
+                if (card & STIC_CSTM_ADV) cs = (cs + 1) & (CSRS - 1);
+                const int fg = ((card & STIC_CSTM_FG3) >> 9) | (card & STIC_CSTM_FG20) | FOREGROUND_BIT;
+                const int bg = stic.regs[STIC_CSR + cs] & STIC_CSR_BG;
+                const uint8_t *mem = (card & STIC_CSTM_SEL) ? stic.gram + (card & STIC_CSTM_C50) : grom + (card & STIC_CSTM_C);
+                for (int j = 0; j < CARD_HEIGHT; j++) render_line(mem[j], nx, ny + j * Y_SCALE, fg, bg);
+            }
+        }
+    }
+}
+
+static INTV_HOT void render_fg_bg_mode(void) {
+    int ny = (OVERSCAN_TOP_HEIGHT + stic.row_delay) * Y_SCALE;
+    for (int h = 0; h < BACKTAB_HEIGHT; h++, ny += CARD_HEIGHT * Y_SCALE) {
+        int nx = (OVERSCAN_LEFT_WIDTH + stic.col_delay) * X_SCALE;
+        for (int w = 0; w < BACKTAB_WIDTH; w++, nx += CARD_WIDTH * X_SCALE) {
+            const uint16_t card = stic.backtab[h][w];
+            const int fg = (card & STIC_FBM_FG) | FOREGROUND_BIT;
+            const int bg = ((card & STIC_FBM_BG2) >> 11) | ((card & STIC_FBM_BG310) >> 9);
+            const uint8_t *mem = (card & STIC_FBM_SEL) ? stic.gram + (card & STIC_FBM_C) : grom + (card & STIC_FBM_C);
+            for (int j = 0; j < CARD_HEIGHT; j++) render_line(mem[j], nx, ny + j * Y_SCALE, fg, bg);
+        }
+    }
+}
+
+static INTV_HOT void copy_sprites_to_background(void) {
+    for (int i = MOBS - 1; i >= 0; i--) {
+        sprite_t *s = &stic.sprite[i];
+        if (s->xpos == 0 || (!s->coll && !s->visible)) continue;
+        bool border_coll = false, fg_coll = false;
+        const uint8_t height = (uint8_t)((s->quady ? 4 : 1) * (s->doubley ? 2 : 1) * (s->doubleyres ? 2 : 1) * CARD_HEIGHT);
+        const uint8_t width = (uint8_t)((s->doublex ? 2 : 1) * CARD_WIDTH);
+        const int16_t left_x = (int16_t)((s->xpos - CARD_WIDTH + OVERSCAN_LEFT_WIDTH + stic.col_delay) * X_SCALE);
+        int16_t next_y = (int16_t)((s->ypos - CARD_HEIGHT + OVERSCAN_TOP_HEIGHT + stic.row_delay) * Y_SCALE);
+        const int16_t left_border = (OVERSCAN_LEFT_WIDTH + (stic.left_edge_inhibit ? CARD_WIDTH : 0)) * X_SCALE;
+        const int16_t right_border = (OVERSCAN_LEFT_WIDTH + BACKTAB_WIDTH * CARD_WIDTH - 1 - 1) * X_SCALE;
+        const int16_t top_border = (int16_t)((OVERSCAN_TOP_HEIGHT + (stic.top_edge_inhibit ? CARD_HEIGHT : 0)) * Y_SCALE);
+        const int16_t bottom_border = (OVERSCAN_TOP_HEIGHT + BACKTAB_HEIGHT * CARD_HEIGHT) * Y_SCALE - 1;
+        // (uint8_t y as MAME's: a sprite is 128 lines at most)
+        for (uint8_t y = 0; y < height; y++) {
+            const uint16_t row = stic.rows[i][y];
+            if (row) {
+                for (uint8_t x = 0; x < width; x++) {
+                    if (!(row & (1u << x))) continue;
+                    const int32_t next_x = left_x + x;
+                    if (next_x < left_border || next_x > right_border || next_y < top_border || next_y > bottom_border) {
+                        border_coll = true;
+                        continue;
+                    }
+                    const int cur = get_px(next_x, next_y);
+                    if (cur & FOREGROUND_BIT) {
+                        fg_coll = true;
+                        if (s->behind_foreground) continue;
+                    }
+                    if (s->visible) set_px(next_x, next_y, pen(s->color | (cur & FOREGROUND_BIT)));
+                }
+            }
+            next_y++;
+        }
+        if (s->coll) {
+            if (fg_coll) s->collision |= STIC_MCR_BKGD;
+            if (border_coll) s->collision |= STIC_MCR_BRDR;
+        }
+    }
+}
+
+// The borders: the board keeps their size (intv_pic), and paints the parts
+// that cover the kept area (the left and top boxes grow with the delays)
+static void draw_borders(void) {
+    const int left = (OVERSCAN_LEFT_WIDTH + (stic.left_edge_inhibit ? CARD_WIDTH : stic.col_delay)) * X_SCALE;
+    const int top = (OVERSCAN_TOP_HEIGHT + (stic.top_edge_inhibit ? CARD_HEIGHT : stic.row_delay)) * Y_SCALE;
+    const int bc = stic.border_color;
+    plot_box(0, 0, left, INTV_Y0 + INTV_H, bc);
+    plot_box((OVERSCAN_LEFT_WIDTH + BACKTAB_WIDTH * CARD_WIDTH - 1) * X_SCALE, 0, OVERSCAN_RIGHT_WIDTH, INTV_Y0 + INTV_H, bc);
+    plot_box(0, 0, INTV_X0 + INTV_W, top, bc);
+    intv_pic.border = (uint8_t)bc;
+    intv_pic.col_delay = (uint8_t)stic.col_delay;
+    intv_pic.row_delay = (uint8_t)stic.row_delay;
+    intv_pic.left_inhibit = (uint8_t)stic.left_edge_inhibit;
+    intv_pic.top_inhibit = (uint8_t)stic.top_edge_inhibit;
+}
+
+static void stic_screenrefresh(void) {
+    if (stic.handshake != 0) {
+        stic.handshake = 0;
+        if (stic.color_stack_mode)
+            render_color_stack_mode();
+        else
+            render_fg_bg_mode();
+        render_sprites();
+        for (int i = 0; i < MOBS; i++) stic.sprite[i].collision = 0;
+        copy_sprites_to_background();
+        determine_sprite_collisions();
+        for (int i = 0; i < MOBS; i++) stic.regs[STIC_MCR + i] |= stic.sprite[i].collision;
+        draw_borders();
+    } else {
+        // STIC disabled: all border colour
+        memset(intv_pic.px, stic.border_color, sizeof intv_pic.px);
+        intv_pic.border = (uint8_t)stic.border_color;
+        intv_pic.col_delay = intv_pic.row_delay = 0;
+        intv_pic.left_inhibit = intv_pic.top_inhibit = 0;
+    }
+}
+
+static uint16_t stic_read(unsigned offset) {
+    if (offset < 0x08) return 0x3800 | (stic.regs[offset] & 0x07FF);
+    if (offset < 0x10) return 0x3000 | (stic.regs[offset] & 0x0FFF);
+    if (offset < 0x18) return stic.regs[offset] & 0x3FFF;
+    if (offset < 0x20) return 0x3C00 | (stic.regs[offset] & 0x03FF);
+    switch (offset) {
+    case STIC_GMR: stic.color_stack_mode = 1; return 0x3FFF;
+    case STIC_DER: return 0x3FFF;
+    case STIC_CSR + 0: case STIC_CSR + 1: case STIC_CSR + 2: case STIC_CSR + 3:
+    case STIC_BCR: return 0x3FF0 | (stic.regs[offset] & 0x000F);
+    case STIC_HDR: case STIC_VDR: return 0x3FF8 | (stic.regs[offset] & 0x0007);
+    case STIC_CBR: return 0x3FFC | (stic.regs[offset] & 0x0003);
+    default: return 0x3FFF;
+    }
+}
+
+static void stic_write(unsigned offset, uint16_t data) {
+    sprite_t *s = &stic.sprite[offset & (MOBS - 1)];
+    if (offset < 0x08) {
+        s->doublex = !!(data & STIC_MXR_XSIZE);
+        s->visible = !!(data & STIC_MXR_VIS);
+        s->coll = !!(data & STIC_MXR_COL);
+        s->xpos = data & STIC_MXR_X;
+    } else if (offset < 0x10) {
+        s->yflip = !!(data & STIC_MYR_YFLIP);
+        s->xflip = !!(data & STIC_MYR_XFLIP);
+        s->quady = !!(data & STIC_MYR_YSIZE);
+        s->doubley = !!(data & STIC_MYR_YFULL);
+        s->doubleyres = !!(data & STIC_MYR_YRES);
+        s->ypos = data & STIC_MYR_Y;
+    } else if (offset < 0x18) {
+        s->behind_foreground = !!(data & STIC_MAR_PRI);
+        s->grom = !(data & STIC_MAR_SEL);
+        s->card = (data & STIC_MAR_C) >> 3;
+        s->color = ((data & STIC_MAR_FG3) >> 9) | (data & STIC_MAR_FG20);
+    } else if (offset < 0x20) {
+        data &= (uint16_t)~(1 << (offset & (MOBS - 1)));
+    } else {
+        switch (offset) {
+        case STIC_DER: stic.handshake = 1; break;
+        case STIC_GMR: stic.color_stack_mode = 0; break;
+        case STIC_BCR: stic.border_color = data & STIC_BCR_BC; break;
+        case STIC_HDR: stic.col_delay = data & STIC_HDR_DEL; break;
+        case STIC_VDR: stic.row_delay = data & STIC_VDR_DEL; break;
+        case STIC_CBR:
+            stic.left_edge_inhibit = data & STIC_CBR_COL;
+            stic.top_edge_inhibit = (data & STIC_CBR_ROW) >> 1;
+            break;
+        default: break;
+        }
+    }
+    if (offset < STIC_REGISTERS) stic.regs[offset] = data;
+}
+
+void intv_stic_dump(intv_stic_dump_t *d) {
+    memcpy(d->regs, stic.regs, sizeof d->regs);
+    memcpy(d->gram, stic.gram, sizeof d->gram);
+    d->handshake = stic.handshake;
+    d->color_stack_mode = stic.color_stack_mode;
+}
+
+// ---- the AY-3-8914 (ay8910.cpp): registers and the controllers on its ports --------------
+static const uint8_t map8914[16] = {0, 2, 4, 11, 1, 3, 5, 12, 7, 6, 13, 8, 9, 10, 14, 15};
+static const uint8_t mask8914[16] = {0xff, 0x0f, 0xff, 0x0f, 0xff, 0x0f, 0x1f, 0xff, 0x3f, 0x3f, 0x3f, 0xff, 0xff, 0x0f, 0xff, 0xff};
+
+static uint8_t ay_read(unsigned offset) {
+    const uint8_t r = map8914[offset & 15];
+    intv.ay_latch = r;                  // address_w: a register 0-15, so active
+    intv.ay_active = true;
+    if (r == 14) intv.ay[14] = intv.ctrl[0];        // port A: the right controller
+    else if (r == 15) intv.ay[15] = intv.ctrl[1];   // port B: the left one
+    return intv.ay[r] & mask8914[r];
+}
+
+static void ay_write(unsigned offset, uint8_t data) {
+    const uint8_t r = map8914[offset & 15];
+    intv.ay_latch = r;
+    intv.ay_active = true;
+    intv.ay[r] = data;
+    if (r == 13) intv.env_restarts++;
+}
+
+uint8_t intv_ctrl_code(uint16_t keypad, uint16_t disc) {
+    static const uint8_t keypad_table[] = {0xff, 0x3f, 0x9f, 0x5f, 0xd7, 0xb7, 0x77, 0xdb,
+                                           0xbb, 0x7b, 0xdd, 0xbd, 0x7d, 0xde, 0xbe, 0x7e};
+    static const uint8_t disc_table[] = {0xf3, 0xe3, 0xe7, 0xf7, 0xf6, 0xe6, 0xee, 0xfe,
+                                         0xfc, 0xec, 0xed, 0xfd, 0xf9, 0xe9, 0xeb, 0xfb};
+    uint8_t res = 0xff;
+    for (int i = 0; i < 16; i++) {
+        if (keypad >> i & 1) res &= keypad_table[i];
+        if (disc >> i & 1) res &= disc_table[i];
+    }
+    return res;
+}
+
+// ---- the memory map (intv_mem) -------------------------------------------------------------
+static inline bool stic_open(void) { return intv.bus_copy_mode || !stic.handshake; }
+
+static uint16_t read_io(uint16_t a) {
+    switch (a >> 8) {
+    case 0x00:
+        if (a < 0x40) return stic_open() ? stic_read(a) : a;
+        return 0;
+    case 0x01:
+        if (a < 0x1F0) return intv.ram8[a - 0x100];
+        return ay_read(a & 15);
+    case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: case 0x36: case 0x37:
+        return 0xff00 | grom[a - 0x3000];
+    case 0x38: case 0x39: case 0x3A: case 0x3B:
+        return stic_open() ? stic.gram[a & 0x1ff] : (a & 0x1ff);
+    default:
+        return 0;
+    }
+}
+
+static void write_io(uint16_t a, uint16_t d) {
+    switch (a >> 8) {
+    case 0x00:
+        if (a < 0x40 && stic_open()) stic_write(a, d);
+        return;
+    case 0x01:
+        if (a < 0x1F0)
+            intv.ram8[a - 0x100] = (uint8_t)d;
+        else
+            ay_write(a & 15, (uint8_t)d);
+        return;
+    case 0x02: case 0x03:
+        if (a < 0x360) intv.ram16[a - 0x200] = d;
+        return;
+    case 0x38: case 0x39: case 0x3A: case 0x3B:
+        if (stic_open()) stic.gram[a & 0x1ff] = (uint8_t)d;
+        return;
+    default:
+        if (cart->type == INTV_RAM && a >= 0xD000 && a <= 0xD7FF) intv.cart_ram[a & 0x7ff] = d & 0xff;
+        else if (cart->type == INTV_GFACT && a >= 0x8800 && a <= 0x8FFF) intv.cart_ram[a & 0x7ff] = d & 0xff;
+        return;
+    }
+}
+
+static INTV_HOT inline uint16_t intv_read(uint16_t a) {
+    const uint16_t *p = rd[a >> 8];
+    return p ? p[a & 0xff] : read_io(a);
+}
+
+uint16_t intv_peek(uint16_t a) {
+    if (a == 0x21) return 0x3FFF;       // (a read of the GMR sets colour stack mode)
+    return intv_read(a);
+}
+
+static uint16_t iab_r(void) {
+    if (intv.reset_vector) {
+        intv.reset_vector = false;
+        return 0x1000;
+    }
+    return 0x1004;
+}
+
+#define CP1610_READ(a) intv_read((uint16_t)(a))
+#define CP1610_WRITE(a, d) write_io((uint16_t)(a), (uint16_t)(d))
+#define CP1610_IAB() iab_r()
+#include "cp1610.inc"
+
+// ---- the timing: lib/sched -----------------------------------------------------------------
+#define SCHED_CPUS 1
+#define SCHED_RUN(d, n) cp1610_run(n)
+#define SCHED_ABORT(d) cp1610_abort()
+#define SCHED_DONE(d) cp1610_done()
+#define SCHED_RESET(d) cp1610_reset()
+#define SCHED_TIMERS 24
+#include "sched/sched.c"
+
+enum { LINE_INTRM = 0 };
+#define CPU_CLOCK 894886                // XTAL(3'579'545) / 4, as a u32
+#define ATTO_PER_CYCLE 1117460771539LL  // HZ_TO_ATTOSECONDS(894886)
+static sched_screen_t screen;
+static int tm_complete, tm_btb[BACKTAB_HEIGHT], tm_sound;
+static bool frame_seen;
+
+static sched_time_t cycles_to_attotime(int n) { return (sched_time_t)n * ATTO_PER_CYCLE; }
+
+static void interrupt_complete(int param) {
+    (void)param;
+    sched_set_input(LINE_INTRM, SCHED_CLEAR_LINE);
+    intv.bus_copy_mode = false;
+}
+
+static void btb_fill(int param) {
+    (void)param;
+    const uint8_t row = intv.backtab_row;
+    for (int col = 0; col < BACKTAB_WIDTH; col++) stic.backtab[row][col] = intv.ram16[col + row * BACKTAB_WIDTH];
+    intv.backtab_row++;
+}
+
+static void sound_update(int param) { (void)param; }   // MAME's 50 Hz stream update: it ends a timeslice
+
+// INTERRUPT_GEN interrupt: the CPU's VBLANK callback
+static void interrupt(void) {
+    const int delay = stic.row_delay;
+    sched_set_input(LINE_INTRM, SCHED_ASSERT_LINE);
+    intv.bus_copy_mode = true;
+    intv.backtab_row = 0;
+    // (MAME's adjust_icount here does nothing: the CPU isn't running in a VBLANK callback)
+    sched_timer_adjust(tm_complete, cycles_to_attotime(VBLANK_END), 0, SCHED_NEVER);
+    for (int row = 0; row < BACKTAB_HEIGHT; row++) {
+        const int row_cycles = (CYCLES_PER_SCANLINE * Y_SCALE * CARD_HEIGHT - ROW_BUSRQ) * row;
+        const int total = FIRST_FETCH - FRAME_BUSRQ + CYCLES_PER_SCANLINE * Y_SCALE * delay + row_cycles;
+        sched_timer_adjust(tm_btb[row], cycles_to_attotime(total), 0, SCHED_NEVER);
+    }
+    stic_screenrefresh();
+}
+
+static void on_frame(void) {            // frame_update: MAME's frame_done hooks run here
+    if (intv_frame_hook) intv_frame_hook();
+    frame_seen = true;
+}
+
+static void on_vblank(int state) {
+    if (state) {
+        intv.frames++;
+        interrupt();
+    }
+}
+
+void intv_power(const uint8_t *exec, const uint8_t *grom_bytes, const intv_cart_t *c) {
+    memset(&intv, 0, sizeof intv);
+    memset(&intv_pic, 0, sizeof intv_pic);
+    intv.ctrl[0] = intv.ctrl[1] = 0xFF;
+    for (int i = 0; i < 0x1000; i++) exec_rom[i] = (uint16_t)(exec[2 * i] << 8 | exec[2 * i + 1]);
+    grom = grom_bytes;
+    cart = c;
+    for (int i = 0; i < 256; i++) ffff_page[i] = 0xFFFF;
+    // the read map
+    for (int p = 0; p < 256; p++) rd[p] = zero_page;
+    rd[0x00] = rd[0x01] = NULL;
+    rd[0x02] = intv.ram16;
+    rd[0x03] = intv.ram16 + 0x100;
+    for (int p = 0x10; p < 0x20; p++) rd[p] = exec_rom + ((p - 0x10) << 8);
+    for (int p = 0x30; p < 0x3C; p++) rd[p] = NULL;
+    rd[0x04] = c->page[0x04] ? c->page[0x04] : ffff_page;
+    for (int p = 0x20; p < 0x30; p++) rd[p] = c->page[p] ? c->page[p] : ffff_page;
+    for (int p = 0x40; p < 0x100; p++) rd[p] = c->page[p] ? c->page[p] : ffff_page;
+    if (c->type == INTV_RAM)
+        for (int p = 0xD0; p < 0xD8; p++) rd[p] = intv.cart_ram + ((p - 0xD0) << 8);
+    if (c->type == INTV_GFACT)
+        for (int p = 0x88; p < 0x90; p++) rd[p] = intv.cart_ram + ((p - 0x88) << 8);
+
+    // the machine: the scheduler, the CPU, the screen and the driver's timers
+    sched_init();
+    tm_sound = sched_timer_alloc(sound_update);         // the sound manager's, first
+    sched_timer_adjust(tm_sound, SCHED_HZ(50), 0, SCHED_HZ(50));
+    sched_cpu(0, CPU_CLOCK, 1, 1);
+    sched_max_quantum(SCHED_HZ(60));
+    sched_line(LINE_INTRM, 0, SCHED_LINE_NORMAL, 0, cp1610_set_intrm);
+    cp1610_init();
+    memset(&screen, 0, sizeof screen);
+    screen.width = 189;
+    screen.height = 240;
+    screen.vis_bottom = 239;
+    screen.frame = 16688918558077436LL;                 // HZ_TO_ATTOSECONDS(59.92)
+    screen.scan = screen.frame / 240;
+    screen.pixel = screen.frame / (240 * 189);
+    screen.vblank_period = 0;                           // the whole 240 lines visible
+    sched_screen_start(&screen, on_frame, on_vblank);
+    tm_complete = sched_timer_alloc(interrupt_complete);
+    for (int row = 0; row < BACKTAB_HEIGHT; row++) tm_btb[row] = sched_timer_alloc(btb_fill);
+
+    // the reset
+    stic_reset();
+    memset(intv.ay, 0, 14);
+    sched_reset_cpu(0);
+    cp1610_reset();
+    intv.reset_vector = true;
+}
+
+void intv_frame(void) {
+    frame_seen = false;
+    while (!frame_seen) sched_timeslice();
+}

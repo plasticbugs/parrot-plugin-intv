@@ -1,0 +1,85 @@
+// license:BSD-3-Clause
+// copyright-holders:Nathan Woods, Frank Palazzolo
+//
+// intv.h -- the Intellivision as MAME 0.288's intv driver runs it
+// (src/mame/mattel/intv*.cpp, stic.cpp, src/devices/bus/intv): the CP1610
+// at 894,886 Hz, the STIC's picture, collisions and bus timing, the
+// AY-3-8914's registers and hand controllers, the EXEC and GROM, the cart
+// and its memory map. The timing is lib/sched, MAME's scheduler, so the
+// CPU runs the cycles MAME's does and a run matches MAME frame by frame.
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+// ---- the picture -------------------------------------------------------------------------
+// MAME draws 189 x 240: borders of 13 pixels left, 17 right and 24 lines
+// top and bottom around the STIC's 160 x 96 cards, each card row two
+// lines. Everything outside x 13-171, lines 24-215 is border colour, so
+// the board keeps only that part: INTV_W x INTV_H at (INTV_X0, INTV_Y0).
+// A pixel is the colour (0-15) with 0x10 for a card's foreground (the
+// bit collisions use).
+#define INTV_X0 13
+#define INTV_Y0 24
+#define INTV_W 160              // x 13-172 (172 is the right border's first column)
+#define INTV_H 192
+#define INTV_FG 0x10
+
+typedef struct {
+    uint8_t px[INTV_H][INTV_W];
+    uint8_t border;             // the border's colour
+    uint8_t col_delay, row_delay, left_inhibit, top_inhibit;   // the borders' size
+} intv_picture_t;
+
+// ---- the cart ----------------------------------------------------------------------------
+// The cart's ROM in 256-word pages: page[p] is the 256 words at p << 8, or
+// NULL for none (0xFFFF there, as MAME's empty cart region). Only pages
+// MAME gives the cart are used: $04, $20-$2F, $40-$FF.
+enum { INTV_STD, INTV_RAM, INTV_GFACT, INTV_WSMLB, INTV_ECS };
+typedef struct {
+    const uint16_t *page[256];
+    const uint16_t *page_f0_1[16];   // WSMLB's second ROM page at $F000 (ECS bank switching)
+    int type;                   // INTV_STD ...: the cart's RAM, as MAME's slot types
+} intv_cart_t;
+
+// ---- the board ---------------------------------------------------------------------------
+typedef struct {
+    uint8_t ram8[256];          // $0100-$01EF, 8 bits wide
+    uint16_t ram16[0x200];      // $0200-$035F, and 0 to $03FF (unmapped, read as 0)
+    uint16_t cart_ram[0x800];   // a cart's RAM ($D000 or $8800), 8 bits wide
+    uint8_t ay[16];             // the AY-3-8914's registers, in the AY-3-8910's order
+    uint32_t env_restarts;      // writes to its envelope shape (register 13)
+    uint8_t ay_latch;           // the register the last access picked
+    bool ay_active;
+    uint8_t ctrl[2];            // what the hand controllers read: [0] port A (right), [1] port B (left); 0xFF none pressed
+    bool bus_copy_mode;
+    uint8_t backtab_row;
+    bool reset_vector;          // m_maincpu_reset: the next IAB read is the reset vector
+    uint32_t frames;            // VBLANKs so far
+} intv_t;
+
+extern intv_t intv;
+extern intv_picture_t intv_pic;        // the picture the last VBLANK drew
+
+// power on: the EXEC (4K words, big-endian in the file) and GROM (2K)
+// images, and the cart (its pages must stay)
+void intv_power(const uint8_t *exec, const uint8_t *grom, const intv_cart_t *cart);
+// Runs to the next VBLANK's start, then through its interrupt: the STIC
+// has drawn intv_pic. Before the interrupt, hook() (if set) sees the board
+// as MAME's frame_done does, with intv_pic still the last frame's.
+void intv_frame(void);
+extern void (*intv_frame_hook)(void);
+
+// the STIC's state, for a compare with MAME
+typedef struct {
+    int regs[0x33];
+    uint8_t gram[512];
+    int handshake, color_stack_mode;
+} intv_stic_dump_t;
+void intv_stic_dump(intv_stic_dump_t *d);
+uint16_t intv_peek(uint16_t addr);     // a CPU read without its side effects (none here but the GMR)
+
+// the hand controller's lines for its parts, as MAME's handctrl.cpp reads them
+uint8_t intv_ctrl_code(uint16_t keypad, uint16_t disc);
+// keypad bits: 0x8000 "1" .. 0x0080 "9", 0x0040 clear, 0x0020 "0",
+// 0x0010 enter, 0x0008 top buttons, 0x0004 lower left, 0x0002 lower right
+// disc bits: 16 directions, 0x8000 up, then clockwise to 0x0001 up-up-left
