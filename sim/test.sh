@@ -123,7 +123,8 @@ tree() {
 # (the plugin's build takes lib/nescv and lib/ay2sn, as CMakeLists.txt does;
 # with no BIOS or game in the repository, these check what it says without
 # them, as test/run.sh's do)
-intv_build="--src ../lib/nescv/nescv.c --src ../lib/ay2sn/ay2sn.c --define NESCV_FAST_KEYS"
+intv_build="--src ../lib/nescv/nescv.c --src ../lib/ay2sn/ay2sn.c --src ../lib/arcade/arclist.c --src ../lib/arcade/arcdac.c"
+intv_build="$intv_build --define NESCV_FAST_KEYS --define NESCV_PCM"
 if wanted intv; then
     # shellcheck disable=SC2086
     run intv "$kit/src" $intv_build --ms 2000
