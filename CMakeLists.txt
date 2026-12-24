@@ -46,7 +46,7 @@ cvcart_features(intellivision PADS KEYBOARD CARD)
 # is the release's tag without its v. (NEEDS comes after BY: the release
 # check, scripts/check-release.py, doesn't know NEEDS yet and reads its
 # words as the field's before it.)
-cvcart_plugin(intellivision ID parrotcart.intv NAME "Intellivision" VERSION 0.2.0
+cvcart_plugin(intellivision ID parrotcart.intv NAME "Intellivision" VERSION 0.2.1
               BY "Parrot Cart" NEEDS /BIOS/exec.bin /BIOS/grom.bin
               ICON src/icon.txt README CART-README.md FILE INTV.CVP
               HOME /Intellivision OPENS .int .bin .rom .zip FILE_ICON src/file_icon.txt)
