@@ -13,10 +13,13 @@
 //   3. a row in three colours: it loses one, and the clash is counted
 //   4. with NESCV_PCM, a whole picture through lists with samples, the
 //      caller's writes with it, then the lists after and plain lists
+//   5. with NESCV_SPRITES, pictures that move with sprites on them: after
+//      every list the screen and the sprites are one picture's, never two's
+//      (the plain lists, and with NESCV_PCM the ones with samples)
 // and through it all the sound bytes reach the PSG once a frame, and the
-// pattern index matches the slots. Built three times by lib/test.sh: as
-// it is, with NESCV_FAST_KEYS, and with NESCV_PCM (and lib/arcade's
-// arclist.c). Prints "lib/nescv: ok" and exits 0.
+// pattern index matches the slots. Built four times by lib/test.sh: as
+// it is, with NESCV_FAST_KEYS, with NESCV_PCM (and lib/arcade's
+// arclist.c), and with that and NESCV_SPRITES. Prints "lib/nescv: ok" and exits 0.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -100,7 +103,77 @@ static int differences(void) {
     return bad;
 }
 
+#ifdef NESCV_SPRITES
+// 5. picture k: a box of colours that moves (or doesn't) and k's sprites.
+// The console's sprites, by the table R5 points at, against k's.
+typedef struct { int x, y; uint8_t colour; uint16_t rows[16]; } spr_t;
+static int made(uint32_t k, spr_t *s) {
+    const int n = (int)(k * 7 % 21);
+    for (int i = 0; i < n; i++) {
+        s[i].x = (int)((k * 3 + (uint32_t)i * 37) % 256);
+        s[i].y = (int)((k * 5 + (uint32_t)i * 11) % 192);
+        s[i].colour = (uint8_t)(1 + (k + (uint32_t)i) % 15);
+        for (int r = 0; r < 16; r++) s[i].rows[r] = (uint16_t)(((k / 3 + (uint32_t)i) * 2654435761u) >> (r & 15));
+    }
+    return n;
+}
+static uint8_t drawn[192][256];
+static void draw(uint32_t k) {
+    const int at = (int)(k / 4 % 20);           // (four pictures in a row with the same cells)
+    for (int y = 0; y < 192; y++)
+        for (int x = 0; x < 256; x++) drawn[y][x] = (uint8_t)(x / 8 >= at && x / 8 < at + 9 && y / 8 >= at && y / 8 < at + 4 ? 2 + (x >> 2 & 1) : 4);
+}
+static void sprite_pictures(bool pcm) {
+    static uint32_t k;
+    uint64_t index = 1000 + k, last = 0;
+    int bad = 0, seen = 0;
+    for (int l = 0; l < 900; l++) {
+        if (nescv_wants_picture(&enc)) {
+            spr_t s[32];
+            const int n = made(++k, s);
+            index = 1000 + k;
+            nescv_sprites_start(&enc);
+            for (int i = 0; i < n; i++)
+                CHECK(nescv_sprite(&enc, s[i].x, s[i].y, s[i].colour, s[i].rows) == (i < NESCV_SPR_MAX), "sprite %d of picture %u", i, k);
+            draw(k);
+            for (int r = 0; r < NESCV_ROWS; r++) nescv_band(&enc, r, &drawn[r * 8][0], 256, NULL);
+            nescv_band_done(&enc, index, 4);
+        }
+        size_t n = 0;
+#ifdef NESCV_PCM
+        static arc_pcm_t p;
+        p.ns = 1;
+        if (pcm) n = nescv_pcm_list(&enc, &p, list);
+#endif
+        if (!pcm) n = nescv_tv_frame(&enc, NULL, 0, list);
+        CHECK(n <= NESCV_LIST_MAX, "a list of %zu bytes with sprites", n);
+        run_list(list, n);
+        const uint64_t on = enc.shown_index;
+        if (on < 1001) continue;
+        if (on != last) seen++, last = on;
+        spr_t s[32];
+        int want_n = made((uint32_t)(on - 1000), s);
+        if (want_n > NESCV_SPR_MAX) want_n = NESCV_SPR_MAX;
+        const uint8_t *sat = vram + reg[5] * 128;
+        bool ok = sat[want_n * 4] == 0xD0 && reg[1] == 0xE2 && reg[6] == 7;
+        for (int i = 0; i < want_n && ok; i++) {
+            ok = sat[i * 4] == (uint8_t)(s[i].y - 1) && sat[i * 4 + 1] == s[i].x && sat[i * 4 + 3] == s[i].colour;
+            const uint8_t *p = vram + 0x3800 + sat[i * 4 + 2] * 8;
+            for (int r = 0; r < 16; r++) ok = ok && p[r] == s[i].rows[r] >> 8 && p[16 + r] == (s[i].rows[r] & 255);
+        }
+        draw((uint32_t)(on - 1000));
+        for (int y = 0; y < 192 && ok; y += 3)
+            for (int x = 0; x < 256; x += 3) ok = ok && pixel(x, y) == drawn[y][x];
+        if (!ok && bad++ < 3) printf("  list %d: picture %u isn't whole\n", l, (unsigned)(on - 1000));
+    }
+    CHECK(!bad, "%d lists showed a picture with another's sprites or cells", bad);
+    CHECK(seen > (pcm ? 60 : 400), "%d pictures in 900 lists", seen);
+    printf("lib/nescv: %d pictures with sprites in 900 lists%s\n", seen, pcm ? " with samples" : "");
+}
+#endif
+
 int main(void) {
+    reg[5] = 0x36;
     reg[2] = 6;                         // the kernel's start: names at $1800
     nescv_init(&enc);
 
@@ -213,6 +286,13 @@ int main(void) {
     for (int k = 0; k < 10; k++) run_list(list, nescv_tv_frame(&enc, NULL, 0, list));
     CHECK(differences() == 0, "picture 4 changed in plain lists after the samples");
     printf("lib/nescv: a new picture in %d lists with samples (%d to %d T each)\n", lists, best, worst);
+#endif
+#ifdef NESCV_SPRITES
+    sprite_pictures(false);
+#ifdef NESCV_PCM
+    sprite_pictures(true);
+    sprite_pictures(false);
+#endif
 #endif
     CHECK(nescv_check_index(&enc) == 0, "%d index entries point at the wrong slot", nescv_check_index(&enc));
     if (fails) {

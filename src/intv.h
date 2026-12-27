@@ -30,6 +30,22 @@ typedef struct {
     uint8_t col_delay, row_delay, left_inhibit, top_inhibit;   // the borders' size
 } intv_picture_t;
 
+// ---- the MOBs, for a caller that shows them itself -----------------------------------------
+// With intv_mob_hook set, the MOBs aren't in intv_pic unless it says so.
+// Each frame, with the cards drawn and the collisions done, intv_mob has
+// what each MOB shows of itself: the pixels under the border or behind a
+// card's foreground are cleared. The hook returns the MOBs to draw into
+// the picture after all (bit n for MOB n). MOB 0 is in front.
+#define INTV_MOBS 8
+typedef struct {
+    bool shown;
+    uint8_t colour, lines;      // 8 to 128 lines
+    int16_t x, y;               // of its first pixel in intv_pic.px (it can be off the edges)
+    uint16_t *rows;             // bit 0 the left pixel, 16 at most
+} intv_mob_t;
+extern intv_mob_t intv_mob[INTV_MOBS];
+extern uint8_t (*intv_mob_hook)(void);
+
 // ---- the cart ----------------------------------------------------------------------------
 // The cart's ROM in 256-word pages: page[p] is the 256 words at p << 8, or
 // NULL for none (0xFFFF there, as MAME's empty cart region). Only pages

@@ -44,7 +44,8 @@ Open the ECS ROM file in `/Intellivision` (No-Intro names it "[BIOS] Entertainme
 ## What's different
 
 - While a game is talking, the console's sound chip plays the voice and the game's sounds together. The picture can update less often then. The voice starts about 0.06 seconds after the game asks for it.
-- The Intellivision's 160 pixels across are 240 on the console, each pair of pixels as three. Where 8 pixels in a row have more than two colours, some take a colour next to them.
+- The Intellivision's 160 pixels across are 240 on the console, each pair of pixels as three. Where 8 pixels in a row of the background have more than two colours, some take a colour next to them.
+- The Intellivision's eight moving objects are the ColecoVision's own sprites, so they keep their colours over any background. The ColecoVision shows four sprites on a line. When a game needs more, the extra ones are drawn into the background.
 - Tan and grey are both the console's grey.
 - With the ECS, its sound chip and the Intellivision's share the console's three tones and one noise, so the loudest play.
 - The ECS's music keyboard isn't there.
@@ -79,6 +80,7 @@ That makes `build/INTV.CVP`. Copy it to the card's `/PLUGINS/SYSTEMS`.
 - `src/cp1610.inc` is MAME's CP1610, and `src/intv.c` its Intellivision: the STIC, the AY-3-8914's registers, the hand controllers and the ECS, run a frame at a time with `lib/sched`.
 - `src/cart.c` lays a game file out in the Intellivision's memory. A No-Intro `.int` has no memory map, so the games whose map their size doesn't give (Treasure of Tarmin, World Series Major League Baseball, Body Slam! and others) are in a table from MAME's software lists, by CRC. A `.rom` file has its own map.
 - `src/intvcv.c` puts the STIC's picture on the console with `lib/nescv`, and the AY-3-8914 on the SN76489 with `lib/ay2sn`, the 8914's envelope field turned into an AY-3-8910's volume.
+- `src/intvspr.c` makes the STIC's moving objects the console's sprites, at the same places as their pixels in the picture, with the parts behind a card cleared. Where a line would need more than four, the one that loses the fewest colours goes into the picture and stays there until they have all fitted for 90 frames. `lib/nescv`'s `NESCV_SPRITES` turns to a picture's names and its sprites in the same vertical blank, so they never show apart.
 - The Intellivoice is MAME's SP0256 (`lib/sp0256`) in `src/intv.c`. It is on every game when `ivoice.bin` is on the card, as a real Intellivoice passes every cartridge through. Its samples are made as MAME makes them, up to the CPU's time at each access to $0080-$0081. While it talks, `src/intvcv.c` makes lists back to back with 100 samples each, with `lib/nescv`'s `NESCV_PCM` and `lib/arcade`'s DAC. Each sample is the voice mixed with the AY-3-8914's tones and noise, made as square waves at MAME's levels. The Intellivision then runs by the lists' time, so the voice keeps its pitch.
 
 ## Tests

@@ -1,5 +1,5 @@
-Changes since 0.2.0:
+Changes since 0.2.1:
 
-- On a Collectorvision Phoenix, going back to the menu could leave a black screen for about 20 seconds. The menu comes back right away now. Update the cart to firmware 1.27 too, which has the same fix for the menu, ColecoVision and Movies.
+- The Intellivision's moving objects are the ColecoVision's own sprites now. They keep their colours over a busy background, and they no longer spoil the colours behind them. When a game puts more than four on a line, the extra ones are drawn into the background as before.
 
-Source: https://github.com/plasticbugs/parrot-plugin-intv/tree/v0.2.1
+Source: https://github.com/plasticbugs/parrot-plugin-intv/tree/v0.2.2

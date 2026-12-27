@@ -69,6 +69,33 @@ register) at the start of the next list. `nescv_psg()` makes PSG bytes
 from a NES APU's state, for a NES-like sound chip. Everything else is in
 `nescv.h`.
 
+### With sprites
+
+Built with `-DNESCV_SPRITES`, a picture can bring the console's own
+sprites (16 x 16, one colour each), for a machine whose moving objects
+would lose colours in the two-colour cells. It takes about 3 KB of RAM
+more and 4 to 5 KB of code:
+
+```c
+if (nescv_wants_picture(&enc)) {
+    nescv_sprites_start(&enc);
+    for (each sprite, the front one first)
+        nescv_sprite(&enc, x, y, colour, rows);   // rows: 16 of 16 bits, bit 15 left
+    ... nescv_band() and nescv_band_done(), the picture without them
+}
+```
+
+The patterns go in ahead and the attributes into a table that isn't on
+screen, and the flip to the picture's names turns to its sprites too, in
+plain lists and in lists with samples. So the sprites and the background
+never show apart. If only the sprites move, only they are sent.
+
+The console shows four sprites on a line, and all 16 lines of a sprite
+count, the empty ones too. The caller chooses which ones, and draws the
+rest into the picture. Keep a choice for a second or so, or an object at
+the limit changes back and forth (the Intellivision plugin's
+`src/intvspr.c` has one way).
+
 ### With samples
 
 Built with `-DNESCV_PCM` (and `lib/arcade/arclist.c`, `arcdac.c`),

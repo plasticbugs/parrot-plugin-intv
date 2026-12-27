@@ -124,7 +124,7 @@ tree() {
 # with no BIOS or game in the repository, these check what it says without
 # them, as test/run.sh's do)
 intv_build="--src ../lib/nescv/nescv.c --src ../lib/ay2sn/ay2sn.c --src ../lib/arcade/arclist.c --src ../lib/arcade/arcdac.c"
-intv_build="$intv_build --define NESCV_FAST_KEYS --define NESCV_PCM"
+intv_build="$intv_build --define NESCV_FAST_KEYS --define NESCV_PCM --define NESCV_SPRITES --define NESCV_MEMO_BITS=11"
 if wanted intv; then
     # shellcheck disable=SC2086
     run intv "$kit/src" $intv_build --ms 2000

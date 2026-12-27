@@ -7,9 +7,10 @@
 // game and a played game's inputs come from files (none of them in the
 // repository):
 //
-//   tools/armcount/build.sh /tmp/intv-bench.elf test/bench.c src/cart.c
+//   tools/armcount/build.sh /tmp/intv-bench.elf test/bench.c src/cart.c src/intvspr.c
 //       lib/ay2sn/ay2sn.c lib/arcade/arclist.c lib/arcade/arcdac.c sdk/firmware/revc/sdk/swzip.c
 //       --hot src/intv.c src/intvcv.c lib/nescv/nescv.c -- -Isrc -DNESCV_FAST_KEYS -DNESCV_PCM
+//       -DNESCV_SPRITES -DNESCV_MEMO_BITS=11
 //   ~/armcount-venv/bin/python3 tools/armcount/armcount.py /tmp/intv-bench.elf
 //       --load bench_exec=exec.bin --load bench_grom=grom.bin
 //       --load bench_data=GAME.zip --load bench_script=script.txt --lists 3600 --from 2

@@ -258,9 +258,15 @@ static INTV_HOT void render_fg_bg_mode(void) {
     }
 }
 
+intv_mob_t intv_mob[INTV_MOBS];
+uint8_t (*intv_mob_hook)(void);
+
+// (with a hook, a MOB's rows end up as what it shows, and it isn't drawn)
 static INTV_HOT void copy_sprites_to_background(void) {
+    const bool keep = intv_mob_hook != NULL;
     for (int i = MOBS - 1; i >= 0; i--) {
         sprite_t *s = &stic.sprite[i];
+        intv_mob[i].shown = false;
         if (s->xpos == 0 || (!s->coll && !s->visible)) continue;
         bool border_coll = false, fg_coll = false;
         const uint8_t height = (uint8_t)((s->quady ? 4 : 1) * (s->doubley ? 2 : 1) * (s->doubleyres ? 2 : 1) * CARD_HEIGHT);
@@ -271,9 +277,13 @@ static INTV_HOT void copy_sprites_to_background(void) {
         const int16_t right_border = (OVERSCAN_LEFT_WIDTH + BACKTAB_WIDTH * CARD_WIDTH - 1 - 1) * X_SCALE;
         const int16_t top_border = (int16_t)((OVERSCAN_TOP_HEIGHT + (stic.top_edge_inhibit ? CARD_HEIGHT : 0)) * Y_SCALE);
         const int16_t bottom_border = (OVERSCAN_TOP_HEIGHT + BACKTAB_HEIGHT * CARD_HEIGHT) * Y_SCALE - 1;
+        if (keep && s->visible)
+            intv_mob[i] = (intv_mob_t){true, (uint8_t)(s->color & 15), height, (int16_t)(left_x - INTV_X0),
+                                       (int16_t)(next_y - INTV_Y0), stic.rows[i]};
         // (uint8_t y as MAME's: a sprite is 128 lines at most)
         for (uint8_t y = 0; y < height; y++) {
             const uint16_t row = stic.rows[i][y];
+            uint16_t shows = 0;
             if (row) {
                 for (uint8_t x = 0; x < width; x++) {
                     if (!(row & (1u << x))) continue;
@@ -287,15 +297,43 @@ static INTV_HOT void copy_sprites_to_background(void) {
                         fg_coll = true;
                         if (s->behind_foreground) continue;
                     }
-                    if (s->visible) set_px(next_x, next_y, pen(s->color | (cur & FOREGROUND_BIT)));
+                    if (keep) shows |= (uint16_t)(1u << x);
+                    else if (s->visible) set_px(next_x, next_y, pen(s->color | (cur & FOREGROUND_BIT)));
                 }
             }
+            if (keep) stic.rows[i][y] = shows;
             next_y++;
         }
         if (s->coll) {
             if (fg_coll) s->collision |= STIC_MCR_BKGD;
             if (border_coll) s->collision |= STIC_MCR_BRDR;
         }
+    }
+}
+
+// The hook's MOBs: what's under the borders cleared, then the ones it asks
+// for into the picture
+static void hooked_mobs(void) {
+    const int left = stic.left_edge_inhibit ? CARD_WIDTH : stic.col_delay;
+    const int top = (stic.top_edge_inhibit ? CARD_HEIGHT : stic.row_delay) * Y_SCALE;
+    for (int i = 0; i < MOBS; i++) {
+        intv_mob_t *m = &intv_mob[i];
+        if (!m->shown) continue;
+        const int cut = left - m->x;
+        if (cut > 0)
+            for (int y = 0; y < m->lines; y++) m->rows[y] = cut > 15 ? 0 : (uint16_t)(m->rows[y] >> cut << cut);
+        for (int y = 0; y < m->lines && m->y + y < top; y++) m->rows[y] = 0;
+    }
+    const uint8_t draw = intv_mob_hook();
+    for (int i = MOBS - 1; i >= 0; i--) {
+        const intv_mob_t *m = &intv_mob[i];
+        if (!m->shown || !(draw >> i & 1)) continue;
+        for (int y = 0; y < m->lines; y++)
+            for (int x = 0; x < CARD_WIDTH * 2; x++)
+                if (m->rows[y] >> x & 1) {
+                    uint8_t *px = &intv_pic.px[m->y + y][m->x + x];
+                    *px = (uint8_t)pen(m->colour | (*px & FOREGROUND_BIT));
+                }
     }
 }
 
@@ -324,8 +362,9 @@ static void stic_screenrefresh(void) {
             render_fg_bg_mode();
         render_sprites();
         for (int i = 0; i < MOBS; i++) stic.sprite[i].collision = 0;
-        copy_sprites_to_background();
         determine_sprite_collisions();
+        copy_sprites_to_background();
+        if (intv_mob_hook) hooked_mobs();
         for (int i = 0; i < MOBS; i++) stic.regs[STIC_MCR + i] |= stic.sprite[i].collision;
         draw_borders();
     } else {
@@ -334,6 +373,8 @@ static void stic_screenrefresh(void) {
         intv_pic.border = (uint8_t)stic.border_color;
         intv_pic.col_delay = intv_pic.row_delay = 0;
         intv_pic.left_inhibit = intv_pic.top_inhibit = 0;
+        for (int i = 0; i < MOBS; i++) intv_mob[i].shown = false;
+        if (intv_mob_hook) (void)intv_mob_hook();
     }
 }
 

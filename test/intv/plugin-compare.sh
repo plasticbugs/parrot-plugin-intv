@@ -47,7 +47,7 @@ run=${OUT:-/tmp/intvcmp}/plugin-run
 mkdir -p "$out"
 if [ ! -x "$run" ]; then
     "$top/test/host/build.sh" "$top/src" "$run" --src '../lib/nescv/nescv.c' --src '../lib/ay2sn/ay2sn.c' \
-        --src '../lib/arcade/arclist.c' --src '../lib/arcade/arcdac.c' --define NESCV_FAST_KEYS --define NESCV_PCM \
+        --src '../lib/arcade/arclist.c' --src '../lib/arcade/arcdac.c' --define NESCV_FAST_KEYS --define NESCV_PCM --define NESCV_SPRITES --define NESCV_MEMO_BITS=11 \
         --define INTV_MODEL_DUMP --include ../tools/mame-compare 2>"$out/build.log" ||
         { cat "$out/build.log"; exit 1; }
 fi

@@ -302,7 +302,7 @@ b2b_fails() {
 # Intellivoice, and INTV_BIOS alone a run of ECS BASIC (the ECS's ROM
 # opened as the game, typed into on the USB keyboard).
 intv_build="--src ../lib/nescv/nescv.c --src ../lib/ay2sn/ay2sn.c --src ../lib/arcade/arclist.c --src ../lib/arcade/arcdac.c"
-intv_build="$intv_build --define NESCV_FAST_KEYS --define NESCV_PCM"
+intv_build="$intv_build --define NESCV_FAST_KEYS --define NESCV_PCM --define NESCV_SPRITES --define NESCV_MEMO_BITS=11"
 if wanted intv; then
     # shellcheck disable=SC2086
     PC_END=2000 run intv "$kit/src" $intv_build 'note "Intellivision: no game"' 'back to the menu'

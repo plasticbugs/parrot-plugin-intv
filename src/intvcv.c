@@ -19,6 +19,7 @@
 
 #include "arcade/arcdac.h"
 #include "intv.h"
+#include "intvspr.h"
 
 #if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
 #define INTVCV_HOT __attribute__((section(".time_critical.intvcv")))
@@ -62,6 +63,7 @@ void intvcv_init(bool with_ecs, bool with_voice) {
     env_seen = env_t = env2_seen = env2_t = 0;
     ecs = with_ecs;
     voice_init(with_voice);
+    intvspr_init(true);
 }
 
 // ---- the sound -----------------------------------------------------------------------------
@@ -141,6 +143,7 @@ static uint8_t band[8][256];
 
 INTVCV_HOT void intvcv_picture(nescv_t *e, uint64_t index) {
     const uint8_t border = intvcv_color[intv_pic.border & 15];
+    intvspr_give(e);
     for (int r = 0; r < 24; r++) {
         for (int j = 0; j < 8; j++) {
             const uint8_t *in = intv_pic.px[r * 8 + j];
