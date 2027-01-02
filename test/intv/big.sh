@@ -3,7 +3,7 @@
 # board alone (host.c) and in the whole plugin with the models of the
 # console, the card and the PSRAM, from files and from .zip files. Each cart
 # checks itself and ends with ALL OK, or the plugin says why it can't run it.
-# BIOSDIR: exec.bin, grom.bin and ECS.bin. MAME: big-mame.sh.
+# BIOSDIR: exec.bin, grom.bin and ECS.bin.
 set -e
 kit=$(cd "$(dirname "$0")/../.." && pwd)
 bios=$1; work=${2:-${TMPDIR:-/tmp}/intv-big}
