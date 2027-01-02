@@ -32,11 +32,13 @@
 
 // ---- memory --------------------------------------------------------------------------------
 // The game in pool, and after it the ECS's ROM for a game that needs it
-// (72K bytes: the biggest No-Intro game has 48K, and World Series Major
-// League Baseball's 48K and the ECS's 24K are the most). Before the game
+// (76K bytes: World Series Major League Baseball's 48K and the ECS's 24K
+// are 72K, and the biggest .rom file tried, Antarctic Tales (Enhanced
+// Edition), is 77,396 bytes: a .rom is read whole, its header, CRCs and
+// tables too, and cart_load packs its words in place). Before the game
 // starts, the picture encoder's 92 KB isn't used yet: the EXEC's bytes and
 // a zip file go there while they're read (scratch).
-#define POOL_WORDS 0x9000
+#define POOL_WORDS 0x9800
 static uint16_t pool[POOL_WORDS];
 static uint8_t grom[0x800];
 static uint8_t voice_rom[0x800];        // the Intellivoice's SP0256-012

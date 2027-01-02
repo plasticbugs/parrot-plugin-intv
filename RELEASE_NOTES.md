@@ -1,5 +1,5 @@
-Changes since 0.2.1:
+Changes since 0.2.2:
 
-- The Intellivision's moving objects are drawn with the ColecoVision's sprites now. They keep their colours over a busy background, and they no longer spoil the colours behind them. When a game puts more than four on a line, the extra ones are drawn into the background as before.
+- Bigger `.rom` files load now, up to 76K. Antarctic Tales (Enhanced Edition) used to stop with "The game is too big". It plays now.
 
-Source: https://github.com/plasticbugs/parrot-plugin-intv/tree/v0.2.2
+Source: https://github.com/plasticbugs/parrot-plugin-intv/tree/v0.2.3
