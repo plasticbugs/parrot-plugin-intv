@@ -95,8 +95,11 @@ static void bench_start(void) {
         words = (uint16_t *)(void *)CVPSRAM_CACHED;
         room = 0x100000;
     } else if (bench_data[0] == 'P' && bench_data[1] == 'K') {
+        // (its directory is looked for in the last 64K: not from the end of bench_data, past a small zip's)
+        uint32_t zn = sizeof bench_data - 64;
+        while (zn && !bench_data[zn - 1]) zn--;
         swzip_entry_t e, best = {0};
-        for (int i = 0; swzip_entry(bench_data, sizeof bench_data, i, &e); i++)
+        for (int i = 0; swzip_entry(bench_data, zn + 64, i, &e); i++)
             if (e.usize > best.usize) best = e;
         swzip_read(&best, (uint8_t *)pool);
         n = best.usize;
