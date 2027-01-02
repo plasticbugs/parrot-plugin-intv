@@ -16,6 +16,7 @@
 
 #include "cvdiag.h"
 #include "cvframes.h"
+#include "cvpsram.h"
 #include "cvsd.h"
 #include "cvusb.h"
 #include "font8.h"
@@ -31,15 +32,25 @@
 #define HOME "/Intellivision"
 
 // ---- memory --------------------------------------------------------------------------------
-// The game in pool, and after it the ECS's ROM for a game that needs it
-// (76K bytes: World Series Major League Baseball's 48K and the ECS's 24K
-// are 72K, and the biggest .rom file tried, Antarctic Tales (Enhanced
-// Edition), is 77,396 bytes: a .rom is read whole, its header, CRCs and
-// tables too, and cart_load packs its words in place). Before the game
-// starts, the picture encoder's 92 KB isn't used yet: the EXEC's bytes and
-// a zip file go there while they're read (scratch).
+// The game in pool if it fits, and after it the ECS's ROM for a game that
+// needs it (76K bytes: World Series Major League Baseball's 48K and the
+// ECS's 24K are 72K, and Antarctic Tales (Enhanced Edition), a .rom, is
+// 77,396 bytes: a .rom is read whole, its header, CRCs and tables too, and
+// cart_load packs its words in place). Before the game starts, the picture
+// encoder's 92 KB isn't used yet: the EXEC's bytes and a zip file go there
+// while they're read (scratch). What's bigger goes to the PSRAM, and the
+// pool is then the cart's RAM and its maps.
 #define POOL_WORDS 0x9800
-static uint16_t pool[POOL_WORDS];
+static uint16_t __attribute__((aligned(4))) pool[POOL_WORDS];
+// the PSRAM: a game, more of the cart's memory, the .cfg's text, a zip
+#define BIG_GAME ((uint16_t *)(void *)CVPSRAM_CACHED)
+#define BIG_GAME_MAX 0x200000u          // 16 pages of 16 4Ks: all a paged cart can have
+#define BIG_MEM  ((uint16_t *)(void *)(CVPSRAM_CACHED + 0x200000u))
+#define BIG_MEM_MAX 0x1F0000u
+#define BIG_CFG  ((char *)CVPSRAM_CACHED + 0x3F0000u)
+#define BIG_CFG_MAX 0x10000u
+#define BIG_ZIP  (CVPSRAM_CACHED + 0x400000u)
+#define BIG_ZIP_MAX 0x400000u
 static uint8_t grom[0x800];
 static uint8_t voice_rom[0x800];        // the Intellivoice's SP0256-012
 static intv_cart_t cart;
@@ -95,13 +106,27 @@ static void serve(void) {
     }
 }
 
-// Shows the text and waits for RESET (or the menu combo): a game that
-// can't start. note: the menu's bottom line. The page has the plugin's
-// name and the controls too.
-static void __attribute__((noreturn)) stop(const char *note) {
-    cvf_note(note);
+// Shows the text, with the plugin's name above it: for `frames` TV frames,
+// or for good (0). The picture encoder is nescv_init()'s.
+static void show_text(uint32_t frames) {
     say(2, "INTELLIVISION");
     text_colour[2] = 11;
+    uint64_t index = 1;
+    for (const uint32_t from = cvf_frames(); !frames || cvf_frames() - from < frames;) {
+        serve();
+        if (pending || cvf_frames() == seen) continue;
+        seen = cvf_frames();
+        if (nescv_wants_picture(&enc)) text_picture(index++);
+        static const uint8_t quiet[] = {0x9F, 0xBF, 0xDF, 0xFF};
+        len = nescv_tv_frame(&enc, quiet, sizeof quiet, list);
+        pending = true;
+    }
+}
+
+// Shows the text and waits for RESET (or the menu combo): a game that
+// can't start. note: the menu's bottom line. The page has the controls too.
+static void __attribute__((noreturn)) stop(const char *note) {
+    cvf_note(note);
     static const char *const controls[] = {
         "STICK: THE DISC", "LEFT FIRE: TOP BUTTONS", "RIGHT FIRE: LOWER LEFT BUTTON",
         "BOTH FIRES: LOWER RIGHT BUTTON", "*: CLEAR   #: ENTER", "", "RESET: BACK TO THE MENU",
@@ -111,16 +136,8 @@ static void __attribute__((noreturn)) stop(const char *note) {
         text_colour[15 + i] = 7;
     }
     nescv_init(&enc);                   // (scratch's things aren't wanted now)
-    uint64_t index = 1;
-    for (;;) {
-        serve();
-        if (pending || cvf_frames() == seen) continue;
-        seen = cvf_frames();
-        if (nescv_wants_picture(&enc)) text_picture(index++);
-        static const uint8_t quiet[] = {0x9F, 0xBF, 0xDF, 0xFF};
-        len = nescv_tv_frame(&enc, quiet, sizeof quiet, list);
-        pending = true;
-    }
+    show_text(0);
+    __builtin_unreachable();
 }
 
 // ---- the card ------------------------------------------------------------------------------
@@ -205,6 +222,44 @@ static void ecs_alone(void) {
     cart.ecs = pool;
 }
 
+// The PSRAM, started when something first wants it
+static bool psram(void) {
+    static int8_t ok = -1;
+    if (ok < 0) ok = cvpsram_init();
+    return ok;
+}
+static void need_psram(void) {
+    if (psram()) return;
+    say(10, "THIS GAME NEEDS THE CART'S");
+    say(11, "PSRAM, AND IT DIDN'T ANSWER");
+    stop("Intellivision: no PSRAM");
+}
+
+// The .cfg beside a .bin or .int (its name with .cfg), into BIG_CFG: its
+// length, or 0. A file is opened for it, so the game's is read first.
+static size_t beside_cfg(const char *path) {
+    char p[sizeof ((cvl_t *)0)->path + 4];
+    const char *dot = strrchr(path, '.');
+    if (!dot) return 0;
+    const size_t n = (size_t)(dot - path);
+    memcpy(p, path, n);
+    strcpy(p + n, ".cfg");
+    fs_file_t f;
+    if (fs_find(&fs, p, &f) != FS_OK || !f.size || !psram()) return 0;
+    const long got = read_file(&f, (uint8_t *)BIG_CFG, BIG_CFG_MAX);
+    return got > 0 && cart_is_cfg(BIG_CFG, (size_t)got) ? (size_t)got : 0;
+}
+
+// The .cfg in a zip, the same way
+static size_t zipped_cfg(const uint8_t *zip, uint32_t size, const swzip_entry_t *game) {
+    swzip_entry_t e;
+    for (int i = 0; swzip_entry(zip, size, i, &e); i++) {
+        if (!e.data || e.data == game->data || !e.usize || e.usize > BIG_CFG_MAX || !psram()) continue;
+        if (swzip_read(&e, (uint8_t *)BIG_CFG) && cart_is_cfg(BIG_CFG, e.usize)) return e.usize;
+    }
+    return 0;
+}
+
 static bool ends(const char *s, const char *ext) {
     const size_t n = strlen(s), m = strlen(ext);
     if (n < m) return false;
@@ -252,45 +307,93 @@ static void load_game(void) {
     const char *slash = strrchr(b->path, '/');
     const char *name = slash ? slash + 1 : b->path;
     uint8_t *bytes = (uint8_t *)pool;
-    size_t n;
+    size_t n, cfg = 0;
     bool rom = ends(name, ".rom");
     if (ends(name, ".zip")) {
-        // the zip in scratch, its biggest file inflated into the pool
-        if (f.size > sizeof enc - ZIP_AT) goto too_big;
+        // the zip in scratch or the PSRAM, its biggest file inflated into the pool or the PSRAM
         uint8_t *zip = scratch + ZIP_AT;
+        if (f.size > sizeof enc - ZIP_AT) {
+            if (f.size > BIG_ZIP_MAX) goto too_big;
+            need_psram();
+            zip = BIG_ZIP;
+        }
         if (read_file(&f, zip, f.size) != (long)f.size) goto unreadable;
         swzip_entry_t e, best = {0};
         for (int i = 0; swzip_entry(zip, f.size, i, &e); i++)
             if (e.usize > best.usize) best = e;
         if (!best.data || best.usize == 0) goto bad;
-        if (best.usize > sizeof pool) goto too_big;
+        if (best.usize > sizeof pool) {
+            if (best.usize > BIG_GAME_MAX) goto too_big;
+            need_psram();
+            bytes = (uint8_t *)BIG_GAME;
+        }
         if (best.method == 0)
             memmove(bytes, best.data, best.usize);
         else if (!swzip_read(&best, bytes))
             goto bad;
         n = best.usize;
-        rom = n > 3 && bytes[0] == 0xa8 && (bytes[1] ^ bytes[2]) == 0xff;
+        rom = n > 3 && (bytes[0] == 0xa8 || bytes[0] == 0x41 || bytes[0] == 0x61) && (bytes[1] ^ bytes[2]) == 0xff;
+        if (!rom) cfg = zipped_cfg(zip, f.size, &best);
     } else {
-        if (f.size > sizeof pool) goto too_big;
+        if (f.size > sizeof pool) {
+            if (f.size > BIG_GAME_MAX) goto too_big;
+            need_psram();
+            bytes = (uint8_t *)BIG_GAME;
+        }
         if (read_file(&f, bytes, f.size) != (long)f.size) goto unreadable;
         n = f.size;
+        if (!rom) cfg = beside_cfg(b->path);
     }
-    switch (cart_load(&cart, pool, n, POOL_WORDS, rom, &info)) {
+    const bool big = bytes != (uint8_t *)pool;
+    uint16_t *const words = (uint16_t *)(void *)bytes;
+    // A game in the built-in table goes by it, and one without a .cfg by its size
+    int r = CART_NEEDS_CFG;
+    if (!cfg || cart_listed(bytes, n)) r = cart_load(&cart, words, n, big ? BIG_GAME_MAX / 2 : POOL_WORDS, rom, &info), cfg = 0;
+    // what the pool has left, then the PSRAM, for what the cart has more
+    const size_t used = big ? 0 : ((cfg ? n / 2 : info.words) + 255) & ~(size_t)255;
+    cart_mem_t mem = {{pool + used, NULL}, {POOL_WORDS - used, 0}};
+    if ((cfg || rom) && psram()) mem.at[1] = BIG_MEM, mem.left[1] = BIG_MEM_MAX / 2;
+    if (cfg) r = cart_cfg(&cart, words, n, BIG_CFG, cfg, &mem, &info);
+    else if (r == CART_OK && rom) r = cart_rom(&cart, &mem, &info);
+    switch (r) {
     case CART_OK:
         if (info.ecs) {
             // the ECS's ROM (12K words, high byte first) after the game's
-            const size_t at = (info.words + 255) & ~(size_t)255;
-            if (at + 0x3000 > POOL_WORDS) goto too_big;
-            uint8_t *e = (uint8_t *)(pool + at);
+            uint16_t *w = cart_take(&mem, 0x3000);
+            if (!w) goto too_big;
+            uint8_t *e = (uint8_t *)w;
             if (!load_ecs(e)) {
                 say(9, "THIS GAME NEEDS THE ECS:");
                 say(11, "/BIOS/ECS.BIN (24K)");
                 stop("Intellivision: no ECS.bin");
             }
-            for (size_t i = 0; i < 0x3000; i++) pool[at + i] = (uint16_t)(e[2 * i] << 8 | e[2 * i + 1]);
-            cart.ecs = pool + at;
+            for (size_t i = 0; i < 0x3000; i++) w[i] = (uint16_t)(e[2 * i] << 8 | e[2 * i + 1]);
+            cart.ecs = w;
         }
         return;
+    case CART_NEEDS_CFG:
+        say(9, "THIS GAME NEEDS ITS .CFG FILE,");
+        say(10, "WITH THE SAME NAME, NEXT TO IT");
+        say(11, "OR IN ITS .ZIP");
+        stop("Intellivision: no .cfg file");
+    case CART_CC3:
+        say(9, "THIS .ROM IS MADE FOR THE");
+        say(10, "CUTTLE CART 3, WHICH ISN'T");
+        say(11, "SUPPORTED");
+        stop("Intellivision: Cuttle Cart 3");
+    case CART_LTO_MAPPER:
+        say(9, "THIS GAME NEEDS THE LTO FLASH'S");
+        say(10, "MEMORY MAPPER, WHICH ISN'T");
+        say(11, "SUPPORTED");
+        stop("Intellivision: LTO Flash game");
+    case CART_CFG_LINE: {
+        char line[33];
+        snprintf(line, sizeof line, "LINE %d OF THE .CFG FILE", info.line);
+        say(9, line);
+        say(10, "ASKS FOR SOMETHING THAT ISN'T");
+        say(11, "SUPPORTED");
+        stop("Intellivision: its .cfg file");
+    }
     case CART_TOO_BIG: goto too_big;
     case CART_BIOS:
         if (info.crc == ECS_CRC && n == 0x6000) {   // the ECS's ROM: the ECS alone, as with no game
@@ -550,6 +653,12 @@ int main(void) {
     intvcv_init(cart.ecs != NULL, cart.voice != NULL);
     intv_power(scratch + EXEC_AT, grom, &cart);
     nescv_init(&enc);
+    if (info.saves) {                   // (JLP's flash, kept in RAM: writing files takes more RAM than there is)
+        say(9, "THIS GAME KEEPS ITS SAVES IN");
+        say(10, "ITS CARTRIDGE. HERE THEY LAST");
+        say(11, "UNTIL YOU LEAVE THE GAME");
+        show_text(360);
+    }
     late_base = cvf_frames();
     published = 0;
     DUMP_START();

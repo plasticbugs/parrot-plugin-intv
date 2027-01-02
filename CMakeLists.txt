@@ -26,6 +26,7 @@ target_sources(intellivision PRIVATE ${PARROTCART_DIR}/lib/nescv/nescv.c ${PARRO
                ${PARROTCART_SDK}/sdk/swzip.c)
 set_source_files_properties(${PARROTCART_DIR}/lib/nescv/nescv.c src/intv.c src/intvcv.c
     PROPERTIES COMPILE_OPTIONS "-O3;-fno-data-sections")
+set_source_files_properties(src/cart.c src/main.c PROPERTIES COMPILE_OPTIONS "-Os")   # (run once, or little)
 target_compile_definitions(intellivision PRIVATE NESCV_FAST_KEYS NESCV_PCM NESCV_SPRITES
                            NESCV_MEMO_BITS=11)     # (half of the rows remembered: 16 KB)
 parrotcart_frames(intellivision CONTROLLER2 BACK_TO_BACK)   # a whole picture every TV frame: the frame
@@ -41,13 +42,13 @@ parrotcart_frames(intellivision CONTROLLER2 BACK_TO_BACK)   # a whole picture ev
 #   CARD                          the card: files and saves (a plugin with
 #                                 OPENS needs it to read its file)
 # To add one later, add its word here and its code to src/main.c.
-cvcart_features(intellivision PADS KEYBOARD CARD)
+cvcart_features(intellivision PADS KEYBOARD PSRAM CARD)
 
 # The plugin (docs/plugin-rules.md): the ID is yours for good; the version
 # is the release's tag without its v. (NEEDS comes after BY: the release
 # check, scripts/check-release.py, doesn't know NEEDS yet and reads its
 # words as the field's before it.)
-cvcart_plugin(intellivision ID parrotcart.intv NAME "Intellivision" VERSION 0.2.3
+cvcart_plugin(intellivision ID parrotcart.intv NAME "Intellivision" VERSION 0.3.0
               BY "Parrot Cart" NEEDS /BIOS/exec.bin /BIOS/grom.bin
               ICON src/icon.txt README CART-README.md FILE INTV.CVP
               HOME /Intellivision OPENS .int .bin .rom .zip FILE_ICON src/file_icon.txt)
