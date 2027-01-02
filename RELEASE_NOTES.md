@@ -1,5 +1,11 @@
-Changes since 0.2.2:
+Changes since 0.2.3:
 
-- Bigger `.rom` files load now, up to 76K. Antarctic Tales (Enhanced Edition) used to stop with "The game is too big". It plays now.
+- Large games load now. A `.rom` can be as big as the format allows, and a `.bin` up to 2 MB.
+- A `.bin` game with a `.cfg` file works. Keep the two together with the same name, or in one `.zip`.
+- Games can switch ROM pages and banks, and use extra RAM on the cartridge, 8 or 16 bits wide.
+- JLP's extra RAM and fast math work. Games that save to JLP flash can save while you play, but the saves are gone when you leave the game.
+- If a game needs something the plugin doesn't have, such as its `.cfg` file, the screen says what.
 
-Source: https://github.com/plasticbugs/parrot-plugin-intv/tree/v0.2.3
+All of this was checked with test programs, not with real large games yet.
+
+Source: https://github.com/plasticbugs/parrot-plugin-intv/tree/v0.3.0

@@ -35,6 +35,7 @@ Open the ECS ROM file in `/Intellivision` (No-Intro names it "[BIOS] Entertainme
 ## The card
 
 - Games go in `/Intellivision`, as `.int`, `.bin` or `.rom` files, or zipped.
+- A large `.bin` game comes with a `.cfg` file, which says where its parts go. Keep the two together with the same name, as `Game.bin` and `Game.cfg`, or zip them together. If a game needs its `.cfg` and it isn't there, the screen says so.
 - `/BIOS/exec.bin` (8K) and `/BIOS/grom.bin` (2K) are the Intellivision's EXEC and GROM. Every game needs them.
 - `/BIOS/ECS.bin` (24K) is the ECS's ROM, for the games that need the ECS, such as World Series Major League Baseball.
 - `/BIOS/ivoice.bin` (2K) is the Intellivoice's ROM. With it, the games that talk have their voices: B-17 Bomber, Space Spartans, Bomb Squad, TRON Solar Sailer and World Series Major League Baseball. Without it, they play with no voice, as on an Intellivision with no Intellivoice.
@@ -49,6 +50,8 @@ Open the ECS ROM file in `/Intellivision` (No-Intro names it "[BIOS] Entertainme
 - Tan and grey are both the console's grey.
 - With the ECS, its sound chip and the Intellivision's share the console's three tones and one noise, so the loudest play.
 - The ECS's music keyboard isn't there.
+- Games that save to their own cartridge (JLP flash) can save while you play, but the saves are gone when you leave the game.
+- `.luigi` files, Cuttle Cart 3 `.rom` files and games made for the LTO Flash's memory mapper don't work.
 
 ## Credits
 

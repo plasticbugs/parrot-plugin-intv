@@ -112,6 +112,7 @@ static void show_text(uint32_t frames) {
     say(2, "INTELLIVISION");
     text_colour[2] = 11;
     uint64_t index = 1;
+    serve();                            // (the card's start, just before, takes a while)
     for (const uint32_t from = cvf_frames(); !frames || cvf_frames() - from < frames;) {
         serve();
         if (pending || cvf_frames() == seen) continue;
