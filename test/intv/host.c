@@ -7,7 +7,7 @@
 //   host -exec exec.bin -grom grom.bin -game GAME.int [-ecs ECS.bin]
 //        [-voice ivoice.bin [-speech FILE]] [-ram FILE]
 //        [-frames N] [-script FILE] [-dump FILE] [-pix FILE] [-pixevery N]
-//        [-ppm PREFIX] [-ppmevery N]
+//        [-ppm PREFIX] [-ppmevery N] [-text 1]
 //
 // With -ecs the board has the ECS (MAME's intvecs), and with -voice the
 // Intellivoice (MAME's intvoice, or intvecs's speech): -speech writes its
@@ -17,6 +17,7 @@
 // The script's names: lkey, ldisc (the left controller), rkey, rdisc (the
 // right): the keypad's and disc's bits as test/intv/intv.desc gives them;
 // kb0 .. kb6: the ECS keyboard's rows (test/intv/intvecs.desc).
+// -text prints the screen's letters at the end (mkbig.py's test carts).
 // -ppm writes the 189 x 240 picture MAME shows as PREFIX-NNNNN.ppm.
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,6 +60,7 @@ static FILE *dump, *pix, *ram;
 static bool ecs, voice;
 static int pixevery, ppmevery;
 static const char *ppm;
+static bool show;
 static uint32_t frame;
 static uint32_t picture[189 * 240], last[189 * 240];
 
@@ -121,6 +123,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-pixevery")) pixevery = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "-ppm")) ppm = argv[i + 1];
         else if (!strcmp(argv[i], "-ppmevery")) ppmevery = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "-text")) show = atoi(argv[i + 1]);
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 1; }
     }
     if (!exec_path || !grom_path || !game) {
@@ -131,7 +134,7 @@ int main(int argc, char **argv) {
     uint8_t *exec = slurp(exec_path, &n, 0);
     uint8_t *grom = slurp(grom_path, &n, 0);
     size_t gn;
-    const size_t room = 0x10000;        // words
+    const size_t room = 0x100000;       // words: 2 MB, as the plugin's PSRAM has for a game
     uint16_t *buf = calloc(room, 2);
     uint8_t *g = slurp(game, &gn, 0);
     const size_t len = strlen(game);
@@ -151,10 +154,22 @@ int main(int argc, char **argv) {
     }
     static intv_cart_t cart;
     cart_info_t info;
-    const int r = cart_load(&cart, buf, gn, room, rom, &info);
-    if (r != CART_OK) { fprintf(stderr, "%s: cart_load %d\n", game, r); return 1; }
+    // a .cfg beside a .bin or .int, as the plugin has it
+    size_t cn = 0;
+    char *cfg = NULL, cfg_path[1024];
+    snprintf(cfg_path, sizeof cfg_path - 4, "%s", game);
+    if (!rom && strrchr(cfg_path, '.')) {
+        strcpy(strrchr(cfg_path, '.'), ".cfg");
+        FILE *f = fopen(cfg_path, "rb");
+        if (f) fclose(f), cfg = (char *)slurp(cfg_path, &cn, 0);
+        if (cfg && (!cart_is_cfg(cfg, cn) || cart_listed((uint8_t *)buf, gn))) cn = 0;
+    }
+    cart_mem_t mem = {{calloc(0x100000, 2), NULL}, {0x100000, 0}};
+    int r = cn ? cart_cfg(&cart, buf, gn, cfg, cn, &mem, &info) : cart_load(&cart, buf, gn, room, rom, &info);
+    if (r == CART_OK && rom) r = cart_rom(&cart, &mem, &info);
+    if (r != CART_OK) { fprintf(stderr, "%s: cart_load %d, line %d\n", game, r, info.line); return 1; }
     fprintf(stderr, "%s: crc %08x, %u words, type %d, %s%s\n", game, info.crc, info.words, info.type,
-            info.known ? "from the table" : "by its size", info.ecs ? ", needs the ECS" : "");
+            cn ? "by its .cfg" : info.known ? "from the table" : "by its size", info.ecs ? ", needs the ECS" : "");
     static uint16_t ecs_rom[0x3000];
     if (ecs_path) {
         size_t en;
@@ -209,6 +224,12 @@ int main(int argc, char **argv) {
             }
         for (int c = 0; c < 2; c++) intv.ctrl[c] = intv_ctrl_code(key[c], disc[c]);
     }
+    if (show)                           // the screen's letters, a line a row
+        for (int y = 0; y < 12; y++, putchar('\n'))
+            for (int x = 0; x < 20; x++) {
+                const uint16_t w = intv.ram16[y * 20 + x];
+                putchar((w & 0xF800) == 0 ? (w >> 3) + 32 : '?');
+            }
     if (speech) fclose(speech);
     if (ram) fclose(ram);
     if (dump) fclose(dump);

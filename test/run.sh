@@ -300,7 +300,7 @@ b2b_fails() {
 # add a run of a game, INTV_ECS_GAME a run of an ECS game, INTV_VOICE_GAME
 # a run of a game that talks (B-17 Bomber talks from its start) with the
 # Intellivoice, and INTV_BIOS alone a run of ECS BASIC (the ECS's ROM
-# opened as the game, typed into on the USB keyboard).
+# opened as the game, typed into on the USB keyboard) and one of large games.
 intv_build="--src ../lib/nescv/nescv.c --src ../lib/ay2sn/ay2sn.c --src ../lib/arcade/arclist.c --src ../lib/arcade/arcdac.c"
 intv_build="$intv_build --define NESCV_FAST_KEYS --define NESCV_PCM --define NESCV_SPRITES --define NESCV_MEMO_BITS=11"
 if wanted intv; then
@@ -376,6 +376,19 @@ if wanted intv-basic; then
         PC_CARD=$out/card-fat32.cdr PC_OPEN="/Intellivision/ECS.int" PC_END=30000 \
             PC_SCRIPT="6000:key=1 6100:key= 11000:key=1 11100:key= 12500:key=# 12600:key= 20000:typems=80 20000:type=print\s7\r 24000:snap=basic" \
             run intv-basic "$kit/src" $intv_build 'note "INTV 60/s 0L' 'back to the menu'
+    fi
+fi
+if wanted intv-big; then
+    if [ -z "$INTV_BIOS" ] || [ ! -f "$INTV_BIOS/ECS.bin" ]; then
+        echo "intv-big (left out: no INTV_BIOS, or no ECS.bin in it)"
+    else
+        # large games: test carts that check themselves (test/intv/mkbig.py), with no MAME step
+        echo "intv-big"
+        if "$kit/test/intv/big.sh" "$INTV_BIOS" "$out/intv-big" > "$out/intv-big.txt" 2>&1; then
+            echo "  $(grep -c '^ok' "$out/intv-big.txt") large test carts as they should be"
+        else
+            echo "  FAIL:"; grep '^FAIL' "$out/intv-big.txt" || tail -3 "$out/intv-big.txt"; status=1
+        fi
     fi
 fi
 # ---- the examples ----

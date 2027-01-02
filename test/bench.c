@@ -17,7 +17,10 @@
 //       [--load bench_ecs=ECS.bin] [--load bench_voice=ivoice.bin]
 //       [--print intvcv_talk_lists --print intvcv_talk_pictures]
 //
-// (each one command). With bench_ecs loaded, the board has the ECS, and
+// (each one command). A game for the PSRAM (or any other, to see what it
+// costs there) goes in with --load 0x11000000=GAME.bin, its length with
+// --load bench_big=FILE (4 bytes, low first) and its .cfg's text, if it has
+// one, with --load 0x113F0000=GAME.cfg. With bench_ecs loaded, the board has the ECS, and
 // with bench_voice the Intellivoice. The script is test/intv's (mkcart.py's MAME lines:
 // "FRAME lkey|ldisc|rkey|rdisc HEX"), so a bench plays what a compare
 // played. test/intv/bench.sh runs it.
@@ -27,6 +30,7 @@
 
 #include "benchclock.h"
 #include "cart.h"
+#include "cvpsram.h"
 #include "intv.h"
 #include "intvcv.h"
 #include "swzip.h"
@@ -35,12 +39,14 @@ uint8_t bench_exec[0x2000], bench_grom[0x800];
 uint8_t __attribute__((aligned(4))) bench_data[0x13000];    // the game: a zip, or the .int or .rom itself (used in place)
 uint8_t bench_ecs[0x6000];              // the ECS's ROM, or all zero for none
 uint8_t bench_voice[0x800];             // the Intellivoice's ROM, or all zero for none
-char bench_script[65536];
+char bench_script[0xC000];
+uint32_t bench_big;                     // the length of a game in the PSRAM, or 0
 
-static uint16_t pool[0x8000], ecs[0x3000];
+static uint16_t __attribute__((aligned(4))) pool[0x8000], ecs[0x3000];
 static intv_cart_t cart;
 static nescv_t enc;
 static uint8_t list[NESCV_LIST_MAX];
+uint32_t bench_result;                  // cart_load's (CART_OK 0)
 uint32_t pictures, list_bytes;          // (--print pictures)
 static uint16_t keypad[2], disc[2];
 
@@ -74,7 +80,21 @@ static void on_frame(void) { inputs_to(++frames_done); }
 static void bench_start(void) {
     size_t n = sizeof bench_data, room = sizeof pool / 2;
     uint16_t *words = pool;             // (a zip's game goes here)
-    if (bench_data[0] == 'P' && bench_data[1] == 'K') {
+    const char *cfg = (const char *)CVPSRAM_CACHED + 0x3F0000;
+    const size_t cfg_len = bench_big ? strnlen(cfg, 0x10000) : 0;
+    if (bench_big) {
+        n = bench_big;
+        const uint8_t *zip = CVPSRAM_CACHED + 0x400000;
+        if (zip[0] == 'P' && zip[1] == 'K') {       // (a zip there: what inflating it in the PSRAM takes, in list 1)
+            swzip_entry_t e, best = {0};
+            for (int i = 0; swzip_entry(zip, bench_big, i, &e); i++)
+                if (e.usize > best.usize) best = e;
+            swzip_read(&best, CVPSRAM_CACHED);
+            n = best.usize;
+        }
+        words = (uint16_t *)(void *)CVPSRAM_CACHED;
+        room = 0x100000;
+    } else if (bench_data[0] == 'P' && bench_data[1] == 'K') {
         swzip_entry_t e, best = {0};
         for (int i = 0; swzip_entry(bench_data, sizeof bench_data, i, &e); i++)
             if (e.usize > best.usize) best = e;
@@ -88,7 +108,10 @@ static void bench_start(void) {
     cart_info_t info;
     const uint8_t *bytes = (const uint8_t *)words;
     const bool rom = n > 3 && bytes[0] == 0xa8 && (bytes[1] ^ bytes[2]) == 0xff;    // a .rom (Intellicart) file
-    cart_load(&cart, words, n, room, rom, &info);
+    cart_mem_t mem = {{pool, (uint16_t *)(void *)(CVPSRAM_CACHED + 0x200000)}, {sizeof pool / 2, 0xF8000}};
+    int r = cfg_len ? cart_cfg(&cart, words, n, cfg, cfg_len, &mem, &info) : cart_load(&cart, words, n, room, rom, &info);
+    if (r == CART_OK && rom && bench_big) r = cart_rom(&cart, &mem, &info);
+    bench_result = (uint32_t)r;
     if (bench_ecs[0] | bench_ecs[1]) {
         for (int i = 0; i < 0x3000; i++) ecs[i] = (uint16_t)(bench_ecs[2 * i] << 8 | bench_ecs[2 * i + 1]);
         cart.ecs = ecs;
