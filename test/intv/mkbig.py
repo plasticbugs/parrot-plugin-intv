@@ -511,7 +511,7 @@ def paged(name, title, segs, extra='', jlp=False, ecs=None, memattr=''):
     c.write(v + 1, r - 1)
     c.check([(None, 0, at, 2, nm)])
     c.end()
-    if memattr:
+    if memattr and not jlp:
         c.test('8 BIT RAM')
         c.fill(0x8100, 0x200, 0xFF)
         c.end()
@@ -535,7 +535,7 @@ def paged(name, title, segs, extra='', jlp=False, ecs=None, memattr=''):
             a.label(ok)
         c.end()
     if jlp:
-        jlp_tests(c, flash='jlp_flash' in extra)
+        jlp_tests(c, flash='jlp_flash' in extra, under='$8000' in memattr)
     put(name, be(c.finish() + data), '\n'.join(lines) + '\n', seconds=5 + len(order) // 4)
 
 
@@ -544,7 +544,7 @@ def signed(v):
     return v - 0x10000 if v & 0x8000 else v
 
 
-def jlp_tests(c, flash=False, rows=32):
+def jlp_tests(c, flash=False, rows=32, under=False):
     a = c.a
     c.test('JLP RAM')
     c.fill(0x8040, 0x1F40)
@@ -624,9 +624,24 @@ def jlp_tests(c, flash=False, rows=32):
     c.write(0x1234, 0x9000)
     c.write(0x6A7A, 0x8034)
     c.write(0x4321, 0x9000)
-    c.same(0x9000, 16, 0xFFFF)
+    if under:                                   # the .cfg's own 8-bit RAM, there while JLP is off
+        c.is_(0x9000, 0x21)
+        c.fill(0x8100, 0x1000, 0xFF)
+    else:
+        c.same(0x9000, 16, 0xFFFF)
     c.write(0x4A5A, 0x8033)
     c.is_(0x9000, 0x1234)
+    c.end()
+    c.test('CODE IN JLP RAM')
+    for at in (0x8050, 0x8FFC, 0x9F00):         # MVII #n,R0 / INCR R0 / JR R5
+        for i, w in enumerate((0x2B8, at, 0x008, 0x0AF)):
+            c.write(w, at + i)
+        a.jsr(at)
+        ok = c.new('ok')
+        a.cmpi(at + 1, 0)
+        a.beq(ok)
+        a.jsr('miss')
+        a.label(ok)
     c.end()
 
 
@@ -634,6 +649,38 @@ def jlp_rom():
     c = Cart('JLP IN A ROM')
     jlp_tests(c)
     put('jlp.rom', rom([(0x50, c.finish())], windows(0x5000, 0x5FFF, 1)), seconds=10)
+
+
+def saves():
+    """counts its runs in the flash's last row: RUN 1, then RUN 2 with its save kept"""
+    c = Cart('SAVES')
+    a = c.a
+
+    def command(at, key, row):
+        for v, r in ((0x8100, 0x8025), (row, 0x8026), (key, at)):
+            c.write(v, r)
+    command(0x802E, 0xDEC0, 31)
+    a.mvi(0x8100, 0)
+    a.incr(0)                                   # (empty: $FFFF, so 0)
+    a.pshr(0)
+    a.mvii(0x8100, 4)
+    a.mvii(96, 1)
+    a.label('row')
+    a.mvo_(0, 4)
+    a.decr(1)
+    a.bne('row')
+    command(0x802F, 0xBEEF, 31)
+    command(0x802D, 0xC0DE, 31)
+    command(0x802D, 0xC0DE, 24)                 # (and another, which isn't written again)
+    c.test('FLASH KEPT')
+    c.end()
+    a.pulr(0)
+    a.addi(ord('1') - 32, 0)
+    for _ in range(3):
+        a.addr(0, 0)
+    a.addi(7, 0)
+    a.mvo(0, 0x200 + 10 * 20)
+    put('saves.bin', be(c.finish()), '[mapping]\n$0000 - $0FFF = $5000\n[vars]\njlp=3\njlp_flash=4\n', end='-')
 
 
 # ---- a .cfg with parts of pages ---------------------------------------------------------------
@@ -669,6 +716,46 @@ def parts():
     prog = c.finish()
     lines += ['', '[memattr]', '$8040 - $80FF = RAM 16', '[disasm]', 'something else', '[vars]', 'name="Parts"']
     put('parts.bin', be(prog + data[0x1000:]), '\n'.join(lines) + '\n', seconds=10)
+
+
+def halves():
+    """pages that don't fill their 4K: half ones at $4800, and parts of one at $D000, with flat ROM at its end"""
+    c = Cart('PART BANKS')
+    data, lines = [], ['[mapping]', '$0000 - $0FFF = $5000']
+
+    def add(lo, hi, page):
+        start, n = 0x8001 + 0x123 * len(lines), hi - lo + 1
+        at = 0x1000 + len(data)
+        lines.append('$%X - $%X = $%X' % (at, at + n - 1, lo) + ('' if page is None else ' PAGE %X' % page))
+        data.extend((start + i * STEP) & 0xFFFF for i in range(n))
+        return start
+
+    def see(lo, hi, start):
+        a = c.a
+        a.mvii(lo, 4)
+        a.mvii(hi - lo + 1, 1)
+        a.mvii(start, 0)
+        a.mvii(0xFFFF, 2)
+        a.jsr('verify')
+    c.test('HALF AT $4800')
+    got = [(y, add(0x4800, 0x4FFF, y)) for y in (0, 1, 9)]
+    for y, start in got + got[:1]:
+        c.write(0x4A50 | y, 0x4FFF)
+        see(0x4800, 0x4FFF, start)
+    c.end()
+    c.test('PARTS AT $D000')
+    flat = add(0xDE80, 0xDFFF, None)
+    spans = {1: (0xD000, 0xD5FF), 2: (0xD040, 0xDC9F), 0xF: (0xD733, 0xD744)}
+    got = [(y, *v, add(*v, y)) for y, v in spans.items()]
+    for y, lo, hi, start in got:
+        c.write(0xDA50 | y, 0xDFFF)
+        see(lo, hi, start)
+        see(0xDE80, 0xDFFF, flat)
+        c.same(0xDD00, 0x180, 0xFFFF)
+        if lo & 255:
+            c.same(lo & 0xFF00, lo & 255, 0xFFFF)
+    c.end()
+    put('halves.bin', be(c.finish() + data), '\n'.join(lines), seconds=5)      # (no end of line on the last one)
 
 
 # ---- speed: code all over the PSRAM -----------------------------------------------------------
@@ -718,6 +805,56 @@ def heavy(name, pages, jumpy):
     put(name, be(c.finish() + data), '\n'.join(lines) + '\n', end='-')
 
 
+def game(name, pages, stretch):
+    """a big game's work: a stretch of code in one bank, then a flip to another and a jump there, all the time; each
+    bank's stretch copies a card and a run of the screen from its own graphics, and calls a routine in flat ROM"""
+    c = Cart('SPEED')
+    a = c.a
+    rnd = random.Random(2)
+    segs = (0xA, 0xB, 0xC, 0xD, 0xE, 0xF)
+    order = [(s, y) for y in range(pages) for s in segs]
+    rnd.shuffle(order)
+    lines, data, off = ['[mapping]', '$0000 - $0FFF = $5000'], [], 0x1000
+    parts_ = 0x800 // (stretch * 2 + 60)        # stretches in a bank, in its first half; its graphics in the other
+    for k, (s, y) in enumerate(order):
+        base = s << 12
+        b = Asm(base)
+        for i in range(parts_):
+            b.org(base + i * (0x800 // parts_))
+            # (round all the banks once for each stretch; the next bank in another 4K)
+            n = next(q for q in range(k + 1, k + 2 * len(order)) if order[q % len(order)][0] != s)
+            s2, y2 = order[n % len(order)]
+            i2 = (i + (n >= len(order))) % parts_
+            b.mvii(base + 0x800 + rnd.randrange(0x780), 4)
+            b.mvii(0x3800 + 8 * rnd.randrange(64), 5)
+            for _ in range(8):
+                b.mvi_(4, 0)
+                b.mvo_(0, 5)
+            b.mvii(0x200 + 20 * rnd.randrange(1, 11), 5)
+            for _ in range(4):
+                b.mvi_(4, 0)
+                b.andi(0x17FF, 0)
+                b.mvo_(0, 5)
+            for _ in range(stretch):
+                r = rnd.randrange(5)
+                if r == 0: b.mvi_(4, 1)
+                elif r == 1: b.addr(1, 2)
+                elif r == 2: b.mvi(base + 0x800 + rnd.randrange(0x800), 1)
+                elif r == 3: b.xorr(2, 1)
+                else: b.mvo(1, 0x310 + rnd.randrange(16))
+            b.mvii(s2 << 12 | 0xA50 | y2, 0)
+            b.mvo(0, s2 << 12 | 0xFFF)
+            b.j((s2 << 12) + i2 * (0x800 // parts_))
+        m = b.done()
+        data += [m.get(base + i, 0x34) for i in range(0x800)] + [rnd.getrandbits(16) for _ in range(0x800)]
+        lines.append('$%05X - $%05X = $%X000 PAGE %X' % (off, off + 0xFFF, s, y))
+        off += 0x1000
+    s, y = order[0]
+    c.write(s << 12 | 0xA50 | y, s << 12 | 0xFFF)
+    a.j(s << 12)
+    put(name, be(c.finish() + data), '\n'.join(lines) + '\n', end='-')
+
+
 def main():
     global out
     out = sys.argv[1]
@@ -730,15 +867,24 @@ def main():
     icart_files()
     jlp_rom()
     parts()
-    paged('paged160.bin', 'PAGED 160K', {0xA: range(8), 0xC: range(7), 0xF: range(4)}, 'jlp = 3\njlp_flash = 4', jlp=True)
-    paged('paged488.bin', 'PAGED 488K', {0xA: range(16), 0xB: range(16), 0xE: [0, 2, 3, 4], 0xF: range(16), 0xC: range(8)},
+    halves()
+    saves()
+    # paged, by the file's size: 8K for the program and 8K a page. 200K is the biggest game anyone sells (TNT Cowboy,
+    # which has RAM of its own under JLP's too), 512K JLP's board's most, 1 MB the LTO Flash's, and the last one all
+    # the pages there are but $5000's, where the program is.
+    paged('paged200.bin', 'PAGED 200K', {0xA: range(10), 0xC: range(8), 0xF: range(6)}, 'jlp = 3\njlp_flash = 4', jlp=True,
+          memattr='$8000 - $9FFF = RAM 8')
+    paged('paged256.bin', 'PAGED 256K', {0xA: range(8), 0xB: range(8), 0xE: [0, *range(2, 16)]}, 'jlp = 1', jlp=True)
+    paged('paged512.bin', 'PAGED 512K', {0xA: range(16), 0xB: range(16), 0xE: [0, *range(2, 16)], 0xF: range(16)},
           memattr='$8100 - $82FF = RAM 8')
-    paged('paged1416.bin', 'PAGED 1416K', {2: [0, *range(2, 16)], 6: range(16), 7: [0, *range(2, 16)],
-                                          **{s: range(16) for s in (8, 9, 10, 11, 12, 13, 14, 15)}, 4: range(2)})
+    paged('paged1024.bin', 'PAGED 1024K', {7: [0, *range(2, 16)], **{s: range(16) for s in (9, 10, 11, 12, 13, 14, 15)}})
+    paged('paged1544.bin', 'PAGED 1544K', {s: range(16) for s in (2, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)})
     if ecs:
         paged('pagedecs.bin', 'PAGED WITH ECS', {2: [0, 3], 7: [1, 2], 0xA: range(16), 0xE: [0, 5], 0xF: range(4)}, 'ecs = 1', ecs=ecs)
     heavy('straight.bin', 15, False)
     heavy('jumpy.bin', 15, True)
+    game('game200.bin', 4, 60)
+    game('game512.bin', 10, 20)
     # ones that must say why not
     put('nocfg.bin', be(patterns(1, 0x80)), end='no .cfg file')
     put('badline.bin', be(patterns(1, 0x80)), '[mapping]\n$0000 - $1FFF = $5000\n$2000 - $3FFF = $1000\n', end='its .cfg file')

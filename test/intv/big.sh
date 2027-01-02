@@ -12,7 +12,7 @@ python3 "$kit/test/intv/mkbig.py" "$work/big" "$bios/ECS.bin" > "$work/made.txt"
 "$kit/test/intv/build.sh" 2>/dev/null
 cp "$bios/exec.bin" "$bios/grom.bin" "$bios/ECS.bin" "$work/card/BIOS/"
 cp "$work/big/"*.rom "$work/big/"*.bin "$work/big/"*.cfg "$work/card/Intellivision/"
-(cd "$work/big" && for z in paged160 paged1416 icart; do rm -f "$work/card/Intellivision/$z.zip"; zip -qj "$work/card/Intellivision/$z.zip" $z.cfg $z.bin; done
+(cd "$work/big" && for z in paged200 paged1544 icart; do rm -f "$work/card/Intellivision/$z.zip"; zip -qj "$work/card/Intellivision/$z.zip" $z.cfg $z.bin; done
  rm -f "$work/card/Intellivision/flat106.zip"; zip -qj "$work/card/Intellivision/flat106.zip" flat106.rom)
 "$kit/tools/mkcard.sh" "$work/card" "$work/card.img" fat32 mbr > /dev/null
 if [ -z "$BIG_RUN" ]; then
@@ -49,5 +49,22 @@ one() {                                 # FILE SECONDS END ...
 export -f one
 {
     grep -v ' -$' "$work/big/list.txt"
-    for z in paged160 paged1416 icart flat106; do sed -n "s/^$z\.[a-z]* /$z.zip /p" "$work/big/list.txt" | head -1; done
+    for z in paged200 paged1544 icart flat106; do sed -n "s/^$z\.[a-z]* /$z.zip /p" "$work/big/list.txt" | head -1; done
 } | xargs -P "${BIG_JOBS:-3}" -L 1 bash -c 'one "$@"' one
+
+# saves: the game counts its runs, three on the same card, and the card is a good one after
+o=$work/run/saves; mkdir -p "$o"; cp "$work/card.img" "$o/card.img"; want=
+for k in 1 2 3; do
+    (cd "$o" && PC_OUT=. PC_CARD=card.img PC_OPEN=/Intellivision/saves.bin PC_END=9000 INTV_RAM=ram nice "$BIG_RUN" > out.txt 2>&1) || { echo "FAIL: saves: run $k"; exit 1; }
+    got=$(python3 "$kit/test/intv/bigtext.py" "$o/ram" | sed -n 11p)
+    [ "$got" = "$k" ] || { echo "FAIL: saves: run $k counted '$got'; $(grep note "$o/log.txt" | tail -1)"; exit 1; }
+    grep -q 'NO SAVE' "$o/log.txt" && { echo "FAIL: saves: NO SAVE in run $k"; exit 1; }
+done
+echo "ok: saves.bin: 3 runs counted on the card"
+# somebody else's .sav isn't touched, and the screen's page says so
+mkdir -p "$work/other/BIOS" "$work/other/Intellivision"; cp "$work/card/BIOS/"* "$work/other/BIOS/"; cp "$work/big/saves."* "$work/other/Intellivision/"
+head -c 7168 /dev/zero | tr '\0' 'x' > "$work/other/Intellivision/saves.sav"
+"$kit/tools/mkcard.sh" "$work/other" "$o/card.img" fat32 mbr > /dev/null; cp "$o/card.img" "$o/before.img"
+(cd "$o" && PC_OUT=. PC_CARD=card.img PC_OPEN=/Intellivision/saves.bin PC_END=14000 nice "$BIG_RUN" > out.txt 2>&1) || { echo "FAIL: saves: the run with another's .sav"; exit 1; }
+if grep -q 'NO SAVE' "$o/log.txt" && cmp -s "$o/card.img" "$o/before.img"; then echo "ok: saves.bin: another's .sav left alone"; else echo "FAIL: another's .sav: $(grep note "$o/log.txt" | tail -1)"; exit 1; fi
+rm -f "$o/card.img" "$o/before.img"
