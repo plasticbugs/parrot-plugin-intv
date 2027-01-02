@@ -91,6 +91,7 @@ typedef struct {
     uint8_t bank[32], page[16];
     bool jlp_on;
     uint16_t crc, seed;
+    uint16_t dirty_lo, dirty_hi;        // the flash's rows changed since the caller last looked (lo > hi: none)
 } intv_ext_t;
 
 typedef struct {

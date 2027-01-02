@@ -516,7 +516,6 @@ int cart_cfg(intv_cart_t *c, uint16_t *buf, size_t bytes, const char *t, size_t 
             g.x->flash = cart_take(m, (size_t)g.x->flash_rows * JLP_ROW);
             if (!g.x->flash) return CART_TOO_BIG;
             memset(g.x->flash, 0xFF, (size_t)g.x->flash_rows * JLP_ROW * 2);
-            info->saves = true;
         }
     }
     // the pieces in order of their 4K (few, and nearly in order), and where each 4K's start

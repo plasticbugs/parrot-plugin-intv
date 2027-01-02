@@ -32,15 +32,13 @@
 #define HOME "/Intellivision"
 
 // ---- memory --------------------------------------------------------------------------------
-// The game in pool if it fits, and after it the ECS's ROM for a game that
-// needs it (76K bytes: World Series Major League Baseball's 48K and the
-// ECS's 24K are 72K, and Antarctic Tales (Enhanced Edition), a .rom, is
-// 77,396 bytes: a .rom is read whole, its header, CRCs and tables too, and
-// cart_load packs its words in place). Before the game starts, the picture
-// encoder's 92 KB isn't used yet: the EXEC's bytes and a zip file go there
-// while they're read (scratch). What's bigger goes to the PSRAM, and the
-// pool is then the cart's RAM and its maps.
-#define POOL_WORDS 0x9800
+// The game in pool if it fits: every No-Intro game does (48K at the most).
+// A bigger one, and what else a cart needs that the pool has no room for
+// (the ECS's ROM, RAM, maps, JLP's flash) go to the PSRAM, which its cache
+// makes as fast (README.md). Before the game starts, the picture encoder's
+// 81 KB isn't used yet: the EXEC's bytes and a zip file go there while
+// they're read (scratch).
+#define POOL_WORDS 0x6800
 static uint16_t __attribute__((aligned(4))) pool[POOL_WORDS];
 // the PSRAM: a game, more of the cart's memory, the .cfg's text, a zip
 #define BIG_GAME ((uint16_t *)(void *)CVPSRAM_CACHED)
@@ -272,6 +270,11 @@ static bool ends(const char *s, const char *ext) {
     return true;
 }
 
+// A .rom's first bytes (A8; the Cuttle Cart 3's 41 and 61)
+static bool is_rom(const uint8_t *b, size_t n) {
+    return n > 3 && (b[0] == 0xa8 || b[0] == 0x41 || b[0] == 0x61) && (b[1] ^ b[2]) == 0xff;
+}
+
 // The game the menu opened us with, into the pool and the cart (with no
 // game, or the ECS's own ROM opened, the ECS alone)
 static void load_game(void) {
@@ -333,7 +336,7 @@ static void load_game(void) {
         else if (!swzip_read(&best, bytes))
             goto bad;
         n = best.usize;
-        rom = n > 3 && (bytes[0] == 0xa8 || bytes[0] == 0x41 || bytes[0] == 0x61) && (bytes[1] ^ bytes[2]) == 0xff;
+        rom = is_rom(bytes, n);
         if (!rom) cfg = zipped_cfg(zip, f.size, &best);
     } else {
         if (f.size > sizeof pool) {
@@ -343,7 +346,8 @@ static void load_game(void) {
         }
         if (read_file(&f, bytes, f.size) != (long)f.size) goto unreadable;
         n = f.size;
-        if (!rom) cfg = beside_cfg(b->path);
+        if (!rom && is_rom(bytes, n) && !(cfg = beside_cfg(b->path))) rom = true;  // (a .rom by another name)
+        if (!rom && !cfg) cfg = beside_cfg(b->path);
     }
     const bool big = bytes != (uint8_t *)pool;
     uint16_t *const words = (uint16_t *)(void *)bytes;
@@ -353,7 +357,8 @@ static void load_game(void) {
     // what the pool has left, then the PSRAM, for what the cart has more
     const size_t used = big ? 0 : ((cfg ? n / 2 : info.words) + 255) & ~(size_t)255;
     cart_mem_t mem = {{pool + used, NULL}, {POOL_WORDS - used, 0}};
-    if ((cfg || rom) && psram()) mem.at[1] = BIG_MEM, mem.left[1] = BIG_MEM_MAX / 2;
+    if (info.ecs) need_psram();
+    if ((cfg || rom || info.ecs) && psram()) mem.at[1] = BIG_MEM, mem.left[1] = BIG_MEM_MAX / 2;
     if (cfg) r = cart_cfg(&cart, words, n, BIG_CFG, cfg, &mem, &info);
     else if (r == CART_OK && rom) r = cart_rom(&cart, &mem, &info);
     switch (r) {
@@ -419,6 +424,98 @@ no_game:
     say(10, "PICK A GAME IN");
     say(11, HOME);
     stop("Intellivision: no game");
+}
+
+// ---- a game's saves (JLP's flash, which a .cfg file can ask for) -----------------------------
+// The flash's words in a file next to the game, with its name and .sav: a
+// sector with SAVE_MAGIC and its rows, then the rows. A .sav that isn't
+// ours is left alone, and the game's saves last till the power goes. What
+// the game changes is written half a second after its last change, a sector
+// a TV frame, and what's left of it on the way back to the menu.
+#define SAVE_MAGIC "INTVJLP1"
+static fs_file_t save_f;
+static uint16_t save_name[FS_LNAME];
+static bool save_ok, save_failed;
+static uint32_t save_lo = 1, save_hi;   // the file's sectors to write (lo > hi: none)
+static uint32_t save_from;              // the TV frame to start at
+
+static bool save_sector(uint32_t k) {   // file sector k (1 is the flash's first)
+    const uint8_t *f = (const uint8_t *)cart.ext->flash;
+    const size_t at = (k - 1) * 512, size = (size_t)cart.ext->flash_rows * JLP_ROW * 2;
+    memset(sector, 0xFF, sizeof sector);
+    memcpy(sector, f + at, size - at < 512 ? size - at : 512);
+    return fs_write_sec(&fs, k, sector) == FS_OK;
+}
+
+static void save_changes(void) {        // the rows the game changed, as sectors
+    intv_ext_t *x = cart.ext;
+    if (x->dirty_lo > x->dirty_hi) return;
+    const uint32_t lo = 1 + x->dirty_lo * (JLP_ROW * 2u) / 512, hi = 1 + ((x->dirty_hi + 1) * (JLP_ROW * 2u) - 1) / 512;
+    if (save_lo > save_hi) save_lo = lo, save_hi = hi;
+    if (lo < save_lo) save_lo = lo;
+    if (hi > save_hi) save_hi = hi;
+    x->dirty_lo = 0xFFFF, x->dirty_hi = 0;
+    save_from = seen + 30;
+}
+
+static void save_step(void) {
+    if (!save_ok) return;
+    save_changes();
+    if (save_lo > save_hi || (int32_t)(seen - save_from) < 0) return;
+    if (!save_sector(save_lo++)) save_ok = false, save_failed = true;
+}
+
+static void save_rest(void) {           // (cvf_on_exit)
+    save_changes();
+    while (save_ok && save_lo <= save_hi) save_ok = save_sector(save_lo++);
+}
+
+static void save_start(void) {
+    intv_ext_t *x = cart.ext;
+    const cvl_t *b = cvf_launch();
+    if (!x || !x->flash || !b || !b->file_clus) return;
+    save_failed = true;                 // (until it's open)
+    fs_set_writer(&fs, cvsd_write);
+    char folder[sizeof b->path];
+    strcpy(folder, b->path);
+    char *slash = strrchr(folder, '/');
+    if (!slash) return;
+    slash[slash == folder] = 0;         // "/" for the top
+    int n = fs_name16(&fs, folder, b->file_clus, save_name, FS_LNAME - 5);
+    int stem = n;
+    for (int i = n - 1; i > 0 && stem == n; i--)
+        if (save_name[i] == '.') stem = i;
+    if (n <= 0) return;
+    for (int i = 0; i < 4; i++) save_name[stem + i] = (uint8_t)".sav"[i];
+    const uint32_t size = x->flash_rows * (JLP_ROW * 2u), sectors = (size + 511) / 512;
+    bool made;
+    if (fs_create(&fs, folder, save_name, stem + 4, (sectors + 1) * 512, &save_f, &made) != FS_OK ||
+        save_f.size != (sectors + 1) * 512 || fs_open(&fs, &save_f) != FS_OK) return;
+    if (made) {
+        // all of it, its first sector last: a file cut short here has no magic
+        for (uint32_t k = 1; k <= sectors; k++) {
+            if (!save_sector(k)) return;
+            serve();
+        }
+        memset(sector, 0, sizeof sector);
+        memcpy(sector, SAVE_MAGIC, 8);
+        sector[8] = (uint8_t)x->flash_rows, sector[9] = (uint8_t)(x->flash_rows >> 8);
+        if (fs_write_sec(&fs, 0, sector) != FS_OK) return;
+    } else {
+        if (!cvsd_read(fs_lba(&fs, 0), sector) || memcmp(sector, SAVE_MAGIC, 8)) return;
+        for (uint32_t k = 1; k <= sectors; k++) {
+            if (!cvsd_read(fs_lba(&fs, k), sector)) {
+                memset(x->flash, 0xFF, size);
+                return;
+            }
+            const size_t at = (k - 1) * 512;
+            memcpy((uint8_t *)x->flash + at, sector, size - at < 512 ? size - at : 512);
+            serve();
+        }
+    }
+    save_failed = false;
+    save_ok = true;
+    cvf_on_exit(save_rest);
 }
 
 // ---- the controllers -----------------------------------------------------------------------
@@ -526,9 +623,10 @@ static void controllers(void) {
 static void note(uint32_t pics) {
     const uint32_t frames = cvf_frames() - late_base;
     const uint32_t late = frames > published + 1 ? frames - published - 1 : 0;
-    char s[40];
-    snprintf(s, sizeof s, "INTV %u/s %uL %u.%ums", (unsigned)pics, (unsigned)late, (unsigned)(slow_us / 1000),
+    char s[64];
+    snprintf(s, sizeof s - 8, "INTV %u/s %uL %u.%ums", (unsigned)pics, (unsigned)late, (unsigned)(slow_us / 1000),
              (unsigned)(slow_us / 100 % 10));
+    if (save_failed) strcat(s, " NO SAVE");
     cvf_note(s);
 }
 
@@ -651,13 +749,15 @@ int main(void) {
 
     load_game();
     if (load_voice()) cart.voice = voice_rom;
+    save_start();
     intvcv_init(cart.ecs != NULL, cart.voice != NULL);
     intv_power(scratch + EXEC_AT, grom, &cart);
     nescv_init(&enc);
-    if (info.saves) {                   // (JLP's flash, kept in RAM: writing files takes more RAM than there is)
-        say(9, "THIS GAME KEEPS ITS SAVES IN");
-        say(10, "ITS CARTRIDGE. HERE THEY LAST");
-        say(11, "UNTIL YOU LEAVE THE GAME");
+    if (save_failed) {
+        say(8, "THIS GAME SAVES, BUT ITS .SAV");
+        say(9, "FILE ON THE CARD CAN'T BE USED.");
+        say(11, "ITS SAVES WILL BE LOST WHEN YOU");
+        say(12, "LEAVE THE GAME");
         show_text(360);
     }
     late_base = cvf_frames();
@@ -676,6 +776,7 @@ int main(void) {
         (void)talked;
         pending = true;
         const uint32_t us = time_us_32() - t0;
+        save_step();
         if (us > worst_us) worst_us = us;
         if (seen - last_note >= 120) {      // every 2 seconds: the note, and the slowest frame since
             last_note = seen;

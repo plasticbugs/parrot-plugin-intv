@@ -33,7 +33,6 @@ typedef struct {
     bool tables;                // a .rom with its tables: the access nibbles, then the fine ranges
     uint8_t table[48];
     int line;                   // the .cfg's line that stopped it
-    bool saves;                 // it keeps saves in JLP's flash
 } cart_info_t;
 
 // Memory for a cart that has more than flat ROM: [0] the fast one, used

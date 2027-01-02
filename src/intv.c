@@ -642,6 +642,7 @@ static EXT void ext_power(void) {
     x->jlp_on = x->jlp == JLP_ON;
     x->crc = 0;
     x->seed = 0xACE1;
+    x->dirty_lo = 0xFFFF, x->dirty_hi = 0;
     for (int p = 0; p < 256; p++) ext_map(p);
 }
 
@@ -657,6 +658,12 @@ static EXT void jlp_switch(bool on) {
     for (int p = 0x80; p < 0xA0; p++) ext_map(p);
 }
 
+static EXT void flash_dirty(unsigned lo, unsigned hi) {
+    intv_ext_t *x = cart->ext;
+    if (lo < x->dirty_lo) x->dirty_lo = (uint16_t)lo;
+    if (hi > x->dirty_hi) x->dirty_hi = (uint16_t)hi;
+}
+
 // JLP's flash commands: done at once (the real ones take up to 28 ms)
 static EXT void jlp_flash(unsigned a) {
     intv_ext_t *x = cart->ext;
@@ -665,6 +672,7 @@ static EXT void jlp_flash(unsigned a) {
     uint16_t *f = x->flash + row * JLP_ROW;
     if (a == 0x802F) {
         memset(x->flash + (row & ~7u) * JLP_ROW, 0xFF, 8 * JLP_ROW * 2);
+        flash_dirty(row & ~7u, row | 7);
         return;
     }
     if (at < 0x8040 || at + JLP_ROW > 0x9F80) return;
@@ -676,6 +684,7 @@ static EXT void jlp_flash(unsigned a) {
     for (int i = 0; i < JLP_ROW; i++)
         if (f[i] != 0xFFFF) return;     // not empty: dropped
     memcpy(f, m, JLP_ROW * 2);
+    flash_dirty(row, row);
 }
 
 static EXT void jlp_write(uint16_t a, uint16_t d) {
