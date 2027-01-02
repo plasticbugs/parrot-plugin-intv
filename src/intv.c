@@ -601,6 +601,148 @@ static __attribute__((noinline)) void ecs_bank_write(uint16_t a, uint16_t d) {
     ecs_map(k);
 }
 
+// ---- a cart with more than flat ROM (intv_ext_t) ---------------------------------------------
+// (small, not fast: a game does these things far less often than it reads)
+#if defined(__GNUC__) && !defined(__clang__)
+#define EXT __attribute__((noinline, optimize("Os")))
+#else
+#define EXT __attribute__((noinline))
+#endif
+
+// the bus's page p: what reads see there
+static EXT void ext_map(int p) {
+    intv_ext_t *x = cart->ext;
+    if (p != 0x04 && (p < 0x20 || (p >= 0x30 && p < 0x40))) return;     // not the cart's
+    if (x->jlp_on && p >= 0x80 && p < 0xA0) {
+        // (its first and last pages have registers: ext_read)
+        rd[p] = p == 0x80 || p == 0x9F ? NULL : x->jram + ((p - 0x80) << 8);
+        return;
+    }
+    if (cart->ecs && p >= 0x40 && p < 0x48) return;                     // the ECS's RAM
+    const int a = x->attr[p], s = p >> 4;
+    const uint16_t *src = NULL;
+    if ((a & (IA_R | IA_W | IA_B)) == (IA_R | IA_W)) src = x->image[p];     // RAM, before any ROM
+    for (int i = x->seg[s]; !src && i < x->seg[s + 1]; i++) {
+        const intv_piece_t *q = &x->piece[i];
+        if (q->page == x->page[s] && p >= q->first && p < q->first + q->n) src = q->src + ((p - q->first) << 8);
+    }
+    if (!src && (a & IA_R)) src = x->image[a & IA_B ? (x->bank[p >> 3] + (p & 7)) & 0xFF : p];
+    if (!src && cart->ecs) {            // the ECS's ROM, where the cart has none
+        if (s == 2 && x->page[2] == 1) src = cart->ecs + ((p & 15) << 8);
+        else if (s == 7 && x->page[7] == 0) src = cart->ecs + 0x1000 + ((p & 15) << 8);
+        else if (s == 14 && x->page[14] == 1) src = cart->ecs + 0x2000 + ((p & 15) << 8);
+    }
+    rd[p] = src ? src : ffff_page;
+}
+
+static EXT void ext_power(void) {
+    intv_ext_t *x = cart->ext;
+    for (int w = 0; w < 32; w++) x->bank[w] = (uint8_t)(w << 3);   // (the real registers start with anything)
+    memset(x->page, 0, sizeof x->page);
+    x->jlp_on = x->jlp == JLP_ON;
+    x->crc = 0;
+    x->seed = 0xACE1;
+    for (int p = 0; p < 256; p++) ext_map(p);
+}
+
+static EXT void ext_bank(unsigned r, uint8_t b) {    // $0040 + r
+    intv_ext_t *x = cart->ext;
+    const unsigned w = (r & 15) << 1 | r >> 4;
+    x->bank[w] = b;
+    for (unsigned p = w << 3; p < (w << 3) + 8; p++) ext_map((int)p);
+}
+
+static EXT void jlp_switch(bool on) {
+    cart->ext->jlp_on = on;
+    for (int p = 0x80; p < 0xA0; p++) ext_map(p);
+}
+
+// JLP's flash commands: done at once (the real ones take up to 28 ms)
+static EXT void jlp_flash(unsigned a) {
+    intv_ext_t *x = cart->ext;
+    const unsigned at = x->jram[0x25], row = x->jram[0x26];
+    if (!x->flash || row >= x->flash_rows) return;
+    uint16_t *f = x->flash + row * JLP_ROW;
+    if (a == 0x802F) {
+        memset(x->flash + (row & ~7u) * JLP_ROW, 0xFF, 8 * JLP_ROW * 2);
+        return;
+    }
+    if (at < 0x8040 || at + JLP_ROW > 0x9F80) return;
+    uint16_t *m = x->jram + (at - 0x8000);
+    if (a == 0x802E) {
+        memcpy(m, f, JLP_ROW * 2);
+        return;
+    }
+    for (int i = 0; i < JLP_ROW; i++)
+        if (f[i] != 0xFFFF) return;     // not empty: dropped
+    memcpy(f, m, JLP_ROW * 2);
+}
+
+static EXT void jlp_write(uint16_t a, uint16_t d) {
+    intv_ext_t *x = cart->ext;
+    uint16_t *m = x->jram - 0x8000;
+    m[a] = d;
+    if (a < 0x8040) {
+        if (a == 0x8034 && d == 0x6A7A) jlp_switch(false);
+        else if ((a == 0x802D && d == 0xC0DE) || (a == 0x802E && d == 0xDEC0) || (a == 0x802F && d == 0xBEEF)) jlp_flash(a);
+    } else if (a >= 0x9F80 && a < 0x9F8C) {
+        const uint16_t p = m[a & ~1], q = m[a | 1];
+        const int32_t sp = (int16_t)p, sq = (int16_t)q;
+        uint32_t r;
+        switch (a >> 1 & 7) {
+        case 0: r = (uint32_t)(sp * sq); break;
+        case 1: r = (uint32_t)(sp * (int32_t)q); break;
+        case 2: r = (uint32_t)((int32_t)p * sq); break;
+        case 3: r = (uint32_t)p * q; break;
+        // the quotient low, the remainder high (by 0: the document doesn't say; 0 here)
+        case 4: r = q ? (uint32_t)(sp % sq) << 16 | (uint16_t)(sp / sq) : 0; break;
+        default: r = q ? (uint32_t)(p % q) << 16 | (uint16_t)(p / q) : 0; break;
+        }
+        m[0x9F8E] = (uint16_t)r;
+        m[0x9F8F] = (uint16_t)(r >> 16);
+    } else if (a == 0x9FFC) {
+        x->crc ^= d;
+        for (int i = 0; i < 16; i++) x->crc = (uint16_t)(x->crc >> 1 ^ (x->crc & 1 ? 0xAD52 : 0));
+    } else if (a == 0x9FFD) {
+        x->crc = d;
+    }
+}
+
+static EXT uint16_t ext_read(uint16_t a) {
+    intv_ext_t *x = cart->ext;          // (only JLP's first and last pages have no words in rd[])
+    if (a == 0x9FFD) return x->crc;
+    if (a == 0x9FFE) return x->seed = (uint16_t)(x->seed >> 1 ^ (x->seed & 1 ? 0xB400 : 0));
+    if (a >= 0x8040) return x->jram[a - 0x8000];
+    if (a == 0x8024 && x->flash) return (uint16_t)(x->flash_rows - 1);
+    return 0;                           // the first row is 0, and a command reads 0 when it's done
+}
+
+static EXT void ext_write(uint16_t a, uint16_t d) {
+    intv_ext_t *x = cart->ext;
+    const unsigned p = a >> 8;
+    if (p >= 0x80 && p < 0xA0 && x->jlp != JLP_NONE) {
+        if (x->jlp == JLP_ASK && a >= 0x8040) x->jlp = JLP_ON, jlp_switch(true);
+        if (x->jlp_on) {
+            jlp_write(a, d);
+            return;
+        }
+        if (a == 0x8033 && d == 0x4A5A) {
+            jlp_switch(true);
+            return;
+        }
+    }
+    const int at = x->attr[p];
+    if (at & IA_W) {
+        uint16_t *m = x->image[at & IA_B ? (x->bank[p >> 3] + (p & 7)) & 0xFF : p];
+        const uint8_t w = (uint8_t)a;
+        if (m && w >= x->lo[p] && w <= x->hi[p]) m[w] = at & IA_N ? d & 0xFF : d;
+    }
+    if ((x->paged || cart->ecs) && (a & 0x0FFF) == 0x0FFF && (d & 0xFFF0) == ((a & 0xF000) | 0x0A50)) {
+        x->page[a >> 12] = d & 15;
+        for (unsigned q = a >> 12 << 4; q <= p; q++) ext_map((int)q);
+    }
+}
+
 static uint16_t read_io(uint16_t a) {
     switch (a >> 8) {
     case 0x00:
@@ -619,7 +761,7 @@ static uint16_t read_io(uint16_t a) {
     case 0x38: case 0x39: case 0x3A: case 0x3B:
         return stic_open() ? stic.gram[a & 0x1ff] : (a & 0x1ff);
     default:
-        return 0;
+        return cart->ext ? ext_read(a) : 0;
     }
 }
 
@@ -629,6 +771,7 @@ static void write_io(uint16_t a, uint16_t d) {
         if (a < 0x40 && stic_open()) stic_write(a, d);
         else if ((a & 0xfffe) == 0x80 && cart->voice) voice_write(a, d);
         else if (a >= 0xF0 && cart->ecs) ay2_write(a & 15, (uint8_t)d);
+        else if (a >= 0x40 && a < 0x60 && cart->ext && cart->ext->banked) ext_bank(a - 0x40u, (uint8_t)d);
         return;
     case 0x01:
         if (a < 0x1F0)
@@ -645,7 +788,11 @@ static void write_io(uint16_t a, uint16_t d) {
     default:
         if (cart->ecs) {
             if (a >= 0x4000 && a <= 0x47FF) intv.ecs_ram[a & 0x7ff] = d & 0xff;
-            else if ((a & 0x0fff) == 0x0fff) ecs_bank_write(a, d);
+            else if ((a & 0x0fff) == 0x0fff && !cart->ext) ecs_bank_write(a, d);
+        }
+        if (cart->ext) {
+            ext_write(a, d);
+            return;
         }
         if (cart->type == INTV_RAM && a >= 0xD000 && a <= 0xD7FF) intv.cart_ram[a & 0x7ff] = d & 0xff;
         else if (cart->type == INTV_GFACT && a >= 0x8800 && a <= 0x8FFF) intv.cart_ram[a & 0x7ff] = d & 0xff;
@@ -761,10 +908,12 @@ void intv_power(const uint8_t *exec, const uint8_t *grom_bytes, const intv_cart_
         for (int p = 0x88; p < 0x90; p++) rd[p] = intv.cart_ram + ((p - 0x88) << 8);
     if (c->ecs) {
         for (int p = 0x40; p < 0x48; p++) rd[p] = intv.ecs_ram + ((p - 0x40) << 8);
-        ecs_map(2), ecs_map(7), ecs_map(14), ecs_map(15);
+        if (!c->ext) ecs_map(2), ecs_map(7), ecs_map(14), ecs_map(15);
         memset(intv.keys, 0xff, sizeof intv.keys);
         intv.ay2_porta = 0xff;                          // the reset's register 7 write: port A an input
     }
+
+    if (c->ext) ext_power();
 
     // the machine: the scheduler, the CPU, the screen and the driver's timers
     sched_init();

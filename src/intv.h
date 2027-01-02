@@ -51,6 +51,48 @@ extern uint8_t (*intv_mob_hook)(void);
 // NULL for none (0xFFFF there, as MAME's empty cart region). Only pages
 // MAME gives the cart are used: $04, $20-$2F, $40-$FF.
 enum { INTV_STD, INTV_RAM, INTV_GFACT, INTV_WSMLB, INTV_ECS };
+
+// What a large or a homebrew cart has besides flat ROM (not in MAME, so
+// nothing here comes from it): a .rom file's tables or a .cfg file's
+// sections (cart.c), from the public documents README.md lists.
+//   the cart's memory  64K words in 256-word pages, image[]. The bus's page
+//       p shows page p, or for a banked one (IA_B) the page its 2K window's
+//       bank register picks: a write of b to $40+n (window $n000-$n7FF) or
+//       $50+n ($n800-$nFFF) shows page b + (p & 7) at p. IA_W: writes go
+//       there too, IA_N: 8 bits of them.
+//   paged ROM  as the ECS flips pages: a write of $sA5y to $sFFF picks page
+//       y of 16 for the 4K at $s000. A piece shows while its page is on.
+//   JLP  8,000 words of RAM at $8040, a multiplier, a divider, a CRC and
+//       random numbers at $9F80-$9FFF, and its flash's registers at $8023-
+//       $802F. Writes to $8033 and $8034 turn it on and off.
+enum { IA_R = 1, IA_W = 2, IA_N = 4, IA_B = 8 };
+enum { JLP_NONE, JLP_ON, JLP_OFF,       // none; on, or off, at the reset
+       JLP_ASK };                       // on when the game first writes to its RAM (a .rom file can't say)
+#define JLP_ROW 96                      // a flash row's words; 8 rows are a sector, which erases at once
+typedef struct {
+    const uint16_t *src;
+    uint8_t first, n;                   // its bus pages: first to first + n - 1, in one 4K
+    uint8_t page;                       // the page it's on (0-15)
+    uint8_t own;                        // (cart.c's: a page made from parts)
+} intv_piece_t;
+typedef struct {
+    uint16_t *image[256];               // NULL: nothing there
+    uint8_t attr[256];                  // IA_R ..., by bus page
+    uint8_t lo[256], hi[256];           // with IA_W: the words that can be written
+    bool banked;
+    const intv_piece_t *piece;          // in order of their 4K; seg[s] to seg[s + 1] are $s000's
+    uint16_t seg[17];
+    bool paged;
+    uint8_t jlp;                        // JLP_NONE ...
+    uint16_t *jram;                     // 8K words: $8000-$9FFF
+    uint16_t *flash;                    // flash_rows x JLP_ROW words, or NULL
+    uint16_t flash_rows;
+    // as it runs (intv_power sets them)
+    uint8_t bank[32], page[16];
+    bool jlp_on;
+    uint16_t crc, seed;
+} intv_ext_t;
+
 typedef struct {
     const uint16_t *page[256];
     const uint16_t *page_f0_1[16];   // WSMLB's second ROM page at $F000 (ECS bank switching)
@@ -67,6 +109,9 @@ typedef struct {
     // but for the ECS, whose status port reads as ready (as now: speech
     // goes nowhere).
     const uint8_t *voice;
+    // A cart with more than flat ROM, or NULL: then the map is ext's, and
+    // page[], page_f0_1[] and type aren't used.
+    intv_ext_t *ext;
 } intv_cart_t;
 
 // ---- the board ---------------------------------------------------------------------------
