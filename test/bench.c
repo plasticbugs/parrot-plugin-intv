@@ -42,7 +42,7 @@ uint8_t bench_voice[0x800];             // the Intellivoice's ROM, or all zero f
 char bench_script[0xC000];
 uint32_t bench_big;                     // the length of a game in the PSRAM, or 0
 
-static uint16_t __attribute__((aligned(4))) pool[0x8000], ecs[0x3000];
+static uint16_t __attribute__((aligned(4))) pool[0x8000];
 static intv_cart_t cart;
 static nescv_t enc;
 static uint8_t list[NESCV_LIST_MAX];
@@ -116,6 +116,7 @@ static void bench_start(void) {
     if (r == CART_OK && rom && bench_big) r = cart_rom(&cart, &mem, &info);
     bench_result = (uint32_t)r;
     if (bench_ecs[0] | bench_ecs[1]) {
+        uint16_t *const ecs = (uint16_t *)(void *)(CVPSRAM_CACHED + 0x3E0000);  // (where a big ECS game's is)
         for (int i = 0; i < 0x3000; i++) ecs[i] = (uint16_t)(bench_ecs[2 * i] << 8 | bench_ecs[2 * i + 1]);
         cart.ecs = ecs;
     }
